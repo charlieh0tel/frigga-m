@@ -12,7 +12,8 @@ plain ASCII "AT+..." commands. Protocol, as used by Frigga Data Center 1.4.4:
 Shipment text is GB2312; everything else is ASCII. Temperatures are stored in
 tenths of a degree Celsius whatever the display unit is.
 
-Commands:
+Commands (-F/--fahrenheit shows temperatures, and reads bare typed ones, in
+Fahrenheit; the default is Celsius):
   frigga.py                     show every setting (same as "status")
   frigga.py status [--json]
   frigga.py get NAME...
@@ -29,6 +30,7 @@ to the logger's /dev/hidrawN node; see udev/70-frigga.rules.
 import argparse
 import collections
 import datetime as dt
+import fcntl
 import glob
 import json
 import os
@@ -41,6 +43,13 @@ OUT_REPORT_LEN = 62  # report ID + 61 data bytes
 MAX_COMMAND_BYTES = OUT_REPORT_LEN - 1
 REPLY_TIMEOUT = 1.5
 REPLY_GAP = 0.2
+SET_OK = "OK"
+QUERY_TERMINATOR = ";"
+# Every command starts with this; seeing it inside a reply value means
+# another program's reply got mixed in.
+COMMAND_PREFIX = "AT+"
+# Tries per command when replies get mixed; the vendor app also tries 3 times.
+ATTEMPTS = 3
 
 STATES = {
     0: "initial",
@@ -63,6 +72,10 @@ ACTIONS = {
 
 class FriggaError(Exception):
     pass
+
+
+class InUse(FriggaError):
+    """Another frigga holds the logger's lock."""
 
 
 # --------------------------------------------------------------------------
@@ -96,12 +109,17 @@ def open_logger(device=None):
         return Logger(paths[0])
     if wanted in paths:
         return Logger(wanted)
+    busy = None
     for path in paths:
-        dev = Logger(path)
+        try:
+            dev = Logger(path)
+        except InUse as e:
+            busy = e
+            continue
         if dev.query("AT+GETSN:") == wanted:
             return dev
         dev.close()
-    raise FriggaError("no attached logger has path or serial %r" % wanted)
+    raise busy or FriggaError("no attached logger has path or serial %r" % wanted)
 
 
 class Logger:
@@ -112,6 +130,13 @@ class Logger:
             raise FriggaError("no permission for %s -- install udev/70-frigga.rules (see that file)" % path)
         except OSError as e:
             raise FriggaError("cannot open %s: %s" % (path, e.strerror))
+        # Held while open so two copies of frigga (this or the Rust one)
+        # cannot mix their replies.
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self.fd)
+            raise InUse("logger %s is in use by another frigga" % path)
         self.path = path
 
     def close(self):
@@ -143,25 +168,45 @@ class Logger:
         raw = raw.replace(b"\x00", b"").replace(b"\x02", b"")
         return raw.decode("gbk" if encoding != "ascii" else "utf-8", "replace").strip()
 
+    def _checked(self, cmd, encoding, mixed):
+        """Like command, but resend while mixed(cmd, reply) says the reply
+        has another command's reply mixed in."""
+        for _ in range(ATTEMPTS):
+            reply = self.command(cmd, encoding)
+            if not mixed(cmd, reply):
+                return reply
+        raise FriggaError("replies to %s keep mixing with another program's (last: %r); close it" % (cmd, reply))
+
     def query(self, cmd, encoding="ascii"):
         """Send a GET command; return its value, or None if unsupported."""
-        reply = self.command(cmd, encoding)
-        if reply == "":
-            return None
-        if reply.startswith(cmd):
-            reply = reply[len(cmd):]
-        elif ":" in reply:
-            reply = reply.split(":", 1)[1]
-        return reply[:-1] if reply.endswith(";") else reply
+        reply = self._checked(cmd, encoding, query_mixed)
+        return None if reply == "" else query_value(cmd, reply)
 
     def send(self, cmd, encoding="ascii", silent_ok=False):
         """Send a SET command; raise unless the logger answers OK.
         silent_ok: firmware applies some sets without replying (the vendor
         app special-cases the same ones); callers must read back instead."""
-        reply = self.command(cmd, encoding)
-        if reply == "OK" or (silent_ok and reply == ""):
+        reply = self._checked(cmd, encoding, lambda _, whole: COMMAND_PREFIX in whole)
+        if reply == SET_OK or (silent_ok and reply == ""):
             return
         raise FriggaError("%s -> %s" % (cmd, reply or "no reply"))
+
+
+def query_mixed(cmd, reply):
+    """True if a query reply is, or has mixed in, another command's reply:
+    it echoes a different command, or its value holds a command."""
+    return ((reply.startswith(COMMAND_PREFIX) and not reply.startswith(cmd))
+            or COMMAND_PREFIX in query_value(cmd, reply))
+
+
+def query_value(cmd, reply):
+    """The value in a query reply: without the echoed command (or, when the
+    echo is partial, everything through the first ':') and one trailing ';'."""
+    if reply.startswith(cmd):
+        reply = reply[len(cmd):]
+    elif ":" in reply:
+        reply = reply.split(":", 1)[1]
+    return reply[:-len(QUERY_TERMINATOR)] if reply.endswith(QUERY_TERMINATOR) else reply
 
 
 # --------------------------------------------------------------------------
@@ -189,22 +234,31 @@ def format_duration(seconds):
     return "".join(parts)
 
 
-def parse_temp(text):
-    """Return tenths of a degree Celsius. A bare number is Celsius."""
-    m = re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s*\u00b0?\s*([cCfF]?)\s*", text)
+# Temperature units: the one temperatures are shown in, and that a bare
+# typed number means.
+CELSIUS = "C"
+FAHRENHEIT = "F"
+FAHRENHEIT_SCALE = 1.8
+FAHRENHEIT_ZERO = 32
+TENTHS = 10
+
+
+def parse_temp(text, unit=CELSIUS):
+    """Return tenths of a degree Celsius. A trailing C or F picks the unit;
+    a bare number is in unit."""
+    m = re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s*\u00b0?\s*([cCfF]?)\s*", text, re.ASCII)
     if not m:
         raise ValueError("expected a temperature such as 8, -18.5, 8C or 46.4F")
     value = float(m.group(1))
-    if m.group(2) in ("f", "F"):
-        value = (value - 32) / 1.8
-    return int(round(value * 10))
+    if (m.group(2).upper() or unit) == FAHRENHEIT:
+        value = (value - FAHRENHEIT_ZERO) / FAHRENHEIT_SCALE
+    return round(value * TENTHS)
 
 
-def format_temp(tenths, fahrenheit):
-    c = tenths / 10
-    if fahrenheit:
-        return "%.1f F (%.1f C)" % (c * 1.8 + 32, c)
-    return "%.1f C" % c
+def degrees(tenths, unit):
+    """Tenths of a degree Celsius as degrees in unit."""
+    celsius = tenths / TENTHS
+    return celsius * FAHRENHEIT_SCALE + FAHRENHEIT_ZERO if unit == FAHRENHEIT else celsius
 
 
 def parse_offset(text):
@@ -246,17 +300,31 @@ def gb_len(text):
 # Settings
 # --------------------------------------------------------------------------
 
+# Typed and shown for an alarm that is off.
+OFF = "off"
+# Between the low and high limit of a typed or edited alarm.
+RANGE_SEPARATOR = ".."
+# Between the low and high limit of a shown alarm.
+RANGE_SHOWN = " .. "
+HUMIDITY_UNIT = "%RH"
+# Model-string prefix of humidity models: 'M', a digit, 'H'.
+HUMIDITY_MODEL = re.compile(r"M\dH")
+
+
 class Setting:
-    """One configurable value. The 'raw' form is what read() returns."""
+    """One configurable value. The 'raw' form is what read() returns. unit,
+    where taken, is the temperature unit (CELSIUS or FAHRENHEIT) values are
+    shown and typed in."""
     writable = True
     choices = None  # list of (raw, label) for enumerated settings
     hint = ""
+    humidity_only = False  # True if only humidity models answer it
 
     def __init__(self, name, label, get, set_=None):
         self.name, self.label, self.get, self.set = name, label, get, set_
 
     def supported(self, devtype):
-        return True
+        return not self.humidity_only or bool(HUMIDITY_MODEL.match(devtype or ""))
 
     def read(self, dev):
         return self.decode(dev.query(self.get))
@@ -270,14 +338,14 @@ class Setting:
     def encode(self, raw):
         return str(raw)
 
-    def parse(self, text):
+    def parse(self, text, unit=CELSIUS):
         raise NotImplementedError
 
-    def format(self, raw, state):
+    def format(self, raw, unit):
         return str(raw)
 
-    def format_staged(self, raw, state):
-        return self.format(raw, state)
+    def format_staged(self, raw, unit):
+        return self.format(raw, unit)
 
     def same(self, a, b):
         return a == b
@@ -290,7 +358,7 @@ class Info(Setting):
         super().__init__(name, label, get)
         self.fmt = fmt
 
-    def format(self, raw, state):
+    def format(self, raw, unit):
         return self.fmt(raw) if self.fmt else str(raw)
 
 
@@ -298,21 +366,22 @@ class IntSetting(Setting):
     def __init__(self, name, label, get, set_, lo, hi, unit=""):
         super().__init__(name, label, get, set_)
         self.lo, self.hi, self.unit = lo, hi, unit
-        self.hint = "%d to %d%s" % (lo, hi, " " + unit if unit else "")
+        self.range = "%d to %d%s" % (lo, hi, " " + unit if unit else "")
+        self.hint = self.range
 
     def decode(self, value):
         return None if value is None else int(value)
 
-    def parse(self, text):
+    def parse(self, text, unit=CELSIUS):
         try:
             n = int(text.strip())
         except ValueError:
             raise ValueError("expected a whole number")
         if not self.lo <= n <= self.hi:
-            raise ValueError("must be %s" % self.hint)
+            raise ValueError("must be %s" % self.range)
         return n
 
-    def format(self, raw, state):
+    def format(self, raw, unit):
         return "%d %s" % (raw, self.unit) if self.unit else str(raw)
 
 
@@ -321,13 +390,13 @@ class DurationSetting(IntSetting):
         super().__init__(name, label, get, set_, lo, hi)
         self.hint = "%s to %s, e.g. 600, 10m, 1h30m%s" % (format_duration(lo), format_duration(hi), note)
 
-    def parse(self, text):
+    def parse(self, text, unit=CELSIUS):
         n = parse_duration(text)
         if not self.lo <= n <= self.hi:
             raise ValueError("must be %s to %s" % (format_duration(self.lo), format_duration(self.hi)))
         return n
 
-    def format(self, raw, state):
+    def format(self, raw, unit):
         return "%s (%d s)" % (format_duration(raw), raw)
 
 
@@ -340,7 +409,7 @@ class EnumSetting(Setting):
     def decode(self, value):
         return None if value is None else int(value)
 
-    def parse(self, text):
+    def parse(self, text, unit=CELSIUS):
         text = text.strip().lower()
         aliases = {"on": "1", "yes": "1", "true": "1", "off": "0", "no": "0", "false": "0"}
         for raw, label in self.choices:
@@ -351,33 +420,105 @@ class EnumSetting(Setting):
                 return raw
         raise ValueError("expected one of: %s" % self.hint)
 
-    def format(self, raw, state):
+    def format(self, raw, unit):
         return dict(self.choices).get(raw, "unknown (%s)" % raw)
 
 
-class TempSetting(Setting):
-    hint = "degrees; bare number is C, e.g. 8, -18.5, 46.4F"
+class TemperatureScale:
+    """Units and range of an alarm's limits: tenths of a degree Celsius."""
+    # Limits the vendor app allows on any model.
+    min = -400
+    max = 800
+    hint = ("%s, or LOW%sHIGH; a bare number is in the chosen unit, e.g. 2%s8, 35.6F%s46.4F, -25%s-18"
+            % (OFF, RANGE_SEPARATOR, RANGE_SEPARATOR, RANGE_SEPARATOR, RANGE_SEPARATOR))
 
-    def __init__(self, name, label, get, set_, lo=-400, hi=800):
-        super().__init__(name, label, get, set_)
-        self.lo, self.hi = lo, hi
+    @staticmethod
+    def symbol(unit):
+        return unit
 
-    def decode(self, value):
-        return None if value is None else int(value)
-
-    def parse(self, text):
-        tenths = parse_temp(text)
-        if not self.lo <= tenths <= self.hi:
-            raise ValueError("must be %.0f to %.0f C" % (self.lo / 10, self.hi / 10))
+    def parse_limit(self, text, unit):
+        """One limit as typed, in tenths."""
+        tenths = parse_temp(text, unit)
+        if not self.min <= tenths <= self.max:
+            raise ValueError("limits must be %.0f %s to %.0f %s"
+                             % (degrees(self.min, unit), unit, degrees(self.max, unit), unit))
         return tenths
 
-    def format(self, raw, state):
-        return format_temp(raw, state.get("unit") == 1)
+    @staticmethod
+    def limit_text(n, unit):
+        return "%.1f" % degrees(n, unit)
 
 
-class HumiditySetting(IntSetting):
-    def supported(self, devtype):
-        return bool(re.match(r"M\dH", devtype or ""))
+class HumidityScale:
+    """Units and range of an alarm's limits: percent relative humidity."""
+    min = 0
+    max = 100
+    hint = "%s, or LOW%sHIGH %s within %d to %d, e.g. 20%s80" % (
+        OFF, RANGE_SEPARATOR, HUMIDITY_UNIT, min, max, RANGE_SEPARATOR)
+
+    @staticmethod
+    def symbol(unit):
+        return HUMIDITY_UNIT
+
+    def parse_limit(self, text, unit):
+        if not re.fullmatch(r"\s*[+-]?\d+\s*", text, re.ASCII):
+            raise ValueError("expected whole numbers")
+        n = int(text)
+        if not self.min <= n <= self.max:
+            raise ValueError("limits must be %d to %d %s" % (self.min, self.max, HUMIDITY_UNIT))
+        return n
+
+    @staticmethod
+    def limit_text(n, unit):
+        return str(n)
+
+
+# An alarm's low and high limit, in its scale's units.
+Limits = collections.namedtuple("Limits", "low high")
+# The logger has no alarm on/off switch: both limits 0 is off, as the
+# vendor's report treats it.
+ALARM_OFF = Limits(0, 0)
+
+
+class AlarmSetting(Setting):
+    """A low and a high limit, each with its own get and set command, read
+    and written together. Reads as Limits, ALARM_OFF when off."""
+
+    def __init__(self, name, label, low, high, scale, humidity_only=False):
+        """low and high: limit command words, e.g. "LOWT2" for AT+GETLOWT2:
+        and AT+SETLOWT2:."""
+        super().__init__(name, label, None)
+        self.limits = [("AT+GET%s:" % word, "AT+SET%s:" % word) for word in (low, high)]
+        self.scale = scale
+        self.hint = scale.hint
+        self.humidity_only = humidity_only
+
+    def read(self, dev):
+        """Both limits, or None if the logger does not answer either."""
+        values = [dev.query(get) for get, _ in self.limits]
+        return None if None in values else Limits(*map(int, values))
+
+    def write(self, dev, raw):
+        """Low then high; off is both 0."""
+        for (_, set_), n in zip(self.limits, raw):
+            dev.send(set_ + str(n), silent_ok=set_ in SILENT_SETS)
+
+    def parse(self, text, unit=CELSIUS):
+        """'off' or 'LOW..HIGH'; low must be below high."""
+        if text.strip().lower() == OFF:
+            return ALARM_OFF
+        low, sep, high = text.partition(RANGE_SEPARATOR)
+        if not sep:
+            raise ValueError("expected %s or LOW%sHIGH" % (OFF, RANGE_SEPARATOR))
+        low, high = self.scale.parse_limit(low, unit), self.scale.parse_limit(high, unit)
+        if low >= high:
+            raise ValueError("low limit must be below high limit")
+        return Limits(low, high)
+
+    def format(self, raw, unit):
+        if raw == ALARM_OFF:
+            return OFF
+        return "%s %s" % (RANGE_SHOWN.join(self.scale.limit_text(n, unit) for n in raw), self.scale.symbol(unit))
 
 
 class TextSetting(Setting):
@@ -390,7 +531,7 @@ class TextSetting(Setting):
         value = dev.query(self.get, self.encoding)
         return None if value is None else value.rstrip()
 
-    def parse(self, text):
+    def parse(self, text, unit=CELSIUS):
         text = clean_text(text).rstrip()
         if gb_len(text) > self.max_bytes:
             raise ValueError("too long: at most %d bytes" % self.max_bytes)
@@ -400,7 +541,7 @@ class TextSetting(Setting):
         # The vendor app never sends an empty or one-character value.
         dev.send(self.set + raw.ljust(2), self.encoding)
 
-    def format(self, raw, state):
+    def format(self, raw, unit):
         return raw if raw else "(empty)"
 
 
@@ -433,7 +574,7 @@ class NoteSetting(TextSetting):
             chunks.append(current)
         return chunks
 
-    def parse(self, text):
+    def parse(self, text, unit=CELSIUS):
         text = clean_text(text).rstrip()
         if len(self.split(text)) > self.slots:
             raise ValueError("too long: at most %d bytes" % (self.slots * self.slot_bytes))
@@ -477,7 +618,7 @@ class ClockSetting(Setting):
         when = dt.datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
         return ClockReading(when, -offset if m.group(2) else offset, read_at)
 
-    def parse(self, text):
+    def parse(self, text, unit=CELSIUS):
         return parse_offset(text)
 
     def write(self, dev, raw):
@@ -492,12 +633,12 @@ class ClockSetting(Setting):
         utc = (raw.when - dt.timedelta(minutes=raw.offset)).replace(tzinfo=dt.timezone.utc)
         return (utc - raw.read_at).total_seconds()
 
-    def format(self, raw, state):
+    def format(self, raw, unit):
         drift = self.drift(raw)
         note = "in sync" if abs(drift) < 3 else "%+.0f s vs this computer" % drift
         return "%s %s (%s)" % (raw.when.strftime("%Y-%m-%d %H:%M:%S"), format_offset(raw.offset), note)
 
-    def format_staged(self, raw, state):
+    def format_staged(self, raw, unit):
         return "set from this computer, %s" % format_offset(raw)
 
     def same(self, a, b):
@@ -539,14 +680,10 @@ SETTINGS = [
                     "; vendor app offers 1, 2, 5, 10, 30, 60 min"),
     DurationSetting("start-delay", "Start delay", "AT+GETDSTARTTIME:", "AT+SETDSTARTTIME:", 0, 864000),
     EnumSetting("unit", "Display unit", "AT+GETMULTID:UNIT:", "AT+SETMULTID:UNIT:", [(0, "C"), (1, "F")]),
-    TempSetting("high-temp", "High temp alarm", "AT+GETHIGHTEMP:", "AT+SETHIGHTEMP:"),
-    TempSetting("low-temp", "Low temp alarm", "AT+GETLOWTEMP:", "AT+SETLOWTEMP:"),
-    TempSetting("high-temp2", "High temp alarm 2", "AT+GETHIGHT2:", "AT+SETHIGHT2:"),
-    TempSetting("low-temp2", "Low temp alarm 2", "AT+GETLOWT2:", "AT+SETLOWT2:"),
-    TempSetting("high-temp3", "High temp alarm 3", "AT+GETHIGHT3:", "AT+SETHIGHT3:"),
-    TempSetting("low-temp3", "Low temp alarm 3", "AT+GETLOWT3:", "AT+SETLOWT3:"),
-    HumiditySetting("high-humidity", "High humidity alarm", "AT+GETHIGHHUMI:", "AT+SETHIGHHUMI:", 0, 100, "%RH"),
-    HumiditySetting("low-humidity", "Low humidity alarm", "AT+GETLOWHUMI:", "AT+SETLOWHUMI:", 0, 100, "%RH"),
+    AlarmSetting("alarm", "Temp alarm", "LOWTEMP", "HIGHTEMP", TemperatureScale()),
+    AlarmSetting("alarm2", "Temp alarm 2", "LOWT2", "HIGHT2", TemperatureScale()),
+    AlarmSetting("alarm3", "Temp alarm 3", "LOWT3", "HIGHT3", TemperatureScale()),
+    AlarmSetting("humidity-alarm", "Humidity alarm", "LOWHUMI", "HIGHHUMI", HumidityScale(), humidity_only=True),
     EnumSetting("button-stop", "Stop by button", "AT+KEYSTOPENABLEGET:", "AT+KEYSTOPENABLESET:", ON_OFF),
     EnumSetting("repeat-start", "Repeat start", "AT+GETMULTID:MULTON:", "AT+SETMULTID:MULTON:", ON_OFF),
     IntSetting("display-time", "Display on time", "AT+GETMULTID:SLEEPTIME:", "AT+SETMULTID:SLEEPTIME:", 5, 60, "s"),
@@ -562,7 +699,7 @@ def read_settings(dev, names=None):
     state = {}
     devtype = None
     for s in SETTINGS:
-        if names and s.name not in names and s.name not in ("model", "unit"):
+        if names and s.name not in names and s.name != "model":
             continue
         if s.name != "model" and not s.supported(devtype):
             state[s.name] = None
@@ -573,18 +710,11 @@ def read_settings(dev, names=None):
     return state
 
 
-def check_limits(state):
-    """Cross-field checks the vendor app enforces; returns an error or None."""
-    for hi, lo, what in (("high-temp", "low-temp", "temperature"), ("high-humidity", "low-humidity", "humidity")):
-        if state.get(hi) is not None and state.get(lo) is not None and state[hi] <= state[lo]:
-            return "high %s alarm must be above the low %s alarm" % (what, what)
-    return None
-
-
-def apply_changes(dev, changes, state):
+def apply_changes(dev, changes, state, unit=CELSIUS):
     """Write {name: raw} in table order, read back, and return a list of
-    (setting, ok, message). 'state' is updated with what the logger now holds."""
-    results = []
+    (setting, ok, message), temperatures in unit. 'state' is updated with
+    what the logger now holds."""
+    written = []  # (setting, wanted, actual, error); error is None on success
     for s in SETTINGS:
         if s.name not in changes:
             continue
@@ -593,15 +723,22 @@ def apply_changes(dev, changes, state):
             s.write(dev, wanted)
             actual = s.read(dev)
         except FriggaError as e:
-            results.append((s, False, str(e)))
+            written.append((s, wanted, None, str(e)))
             continue
         state[s.name] = actual
+        written.append((s, wanted, actual, None))
+    # Described only once all are written.
+    results = []
+    for s, wanted, actual, error in written:
+        if error is not None:
+            results.append((s, False, error))
+            continue
         if isinstance(s, ClockSetting):
             ok = actual is not None and actual[1] == wanted and abs(s.drift(actual)) < 5
         else:
             ok = actual is not None and s.same(actual, wanted)
-        shown = s.format(actual, state) if actual is not None else "no reply"
-        results.append((s, ok, shown if ok else "wrote %s but logger reports %s" % (s.format_staged(wanted, state), shown)))
+        shown = s.format(actual, unit) if actual is not None else "no reply"
+        results.append((s, ok, shown if ok else "wrote %s but logger reports %s" % (s.format_staged(wanted, unit), shown)))
     return results
 
 
@@ -610,23 +747,29 @@ def apply_changes(dev, changes, state):
 # --------------------------------------------------------------------------
 
 def jsonable(raw):
+    if isinstance(raw, Limits):
+        return None if raw == ALARM_OFF else raw._asdict()
     if isinstance(raw, tuple):
         return {"time": raw[0].strftime("%Y-%m-%dT%H:%M:%S"), "utc_offset": format_offset(raw[1])}
     return raw
 
 
-def print_state(state, as_json):
+def temp_unit(args):
+    return FAHRENHEIT if getattr(args, "fahrenheit", False) else CELSIUS
+
+
+def print_state(state, as_json, unit):
     if as_json:
         print(json.dumps({k: jsonable(v) for k, v in state.items() if v is not None}, indent=2, ensure_ascii=False))
         return
     for s in SETTINGS:
         raw = state.get(s.name)
         if raw is not None:
-            print("%-15s %-22s %s" % (s.name, s.label, s.format(raw, state)))
+            print("%-15s %-22s %s" % (s.name, s.label, s.format(raw, unit)))
 
 
 def cmd_status(dev, args):
-    print_state(read_settings(dev), args.json)
+    print_state(read_settings(dev), args.json, temp_unit(args))
     return 0
 
 
@@ -643,13 +786,14 @@ def cmd_get(dev, args):
         elif args.json:
             continue
         else:
-            print(BY_NAME[name].format(state[name], state))
+            print(BY_NAME[name].format(state[name], temp_unit(args)))
     if args.json:
         print(json.dumps({n: jsonable(state[n]) for n in args.names if state[n] is not None}, indent=2, ensure_ascii=False))
     return status
 
 
 def cmd_set(dev, args):
+    unit = temp_unit(args)
     changes = {}
     for item in args.assignments:
         name, sep, text = item.partition("=")
@@ -659,18 +803,15 @@ def cmd_set(dev, args):
         if not s.writable:
             raise FriggaError("%s is read-only" % name)
         try:
-            changes[name] = s.parse(text)
+            changes[name] = s.parse(text, unit)
         except ValueError as e:
             raise FriggaError("%s: %s" % (name, e))
     state = read_settings(dev)
     for name in changes:
         if state[name] is None:
             raise FriggaError("%s is not supported by this logger" % name)
-    problem = check_limits({**state, **{k: v for k, v in changes.items() if k != "timezone"}})
-    if problem:
-        raise FriggaError(problem)
     status = 0
-    for s, ok, message in apply_changes(dev, changes, state):
+    for s, ok, message in apply_changes(dev, changes, state, unit):
         print("%-15s %s%s" % (s.name, "" if ok else "FAILED: ", message))
         status = status or (0 if ok else 1)
     return status
@@ -719,25 +860,30 @@ def cmd_settings(args):
 # --------------------------------------------------------------------------
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="frigga.py", description="Configure a Frigga M1/M2 USB temperature logger.")
+    # Options accepted before or after the command, as in the Rust CLI.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-F", "--fahrenheit", action="store_true", default=argparse.SUPPRESS,
+                        help="show temperatures in Fahrenheit, and read bare typed ones as Fahrenheit")
+    p = argparse.ArgumentParser(prog="frigga.py", description="Configure a Frigga M1/M2 USB temperature logger.",
+                                parents=[common])
     p.add_argument("--device", help="logger to use: hidraw path or serial number (default: $FRIGGA_DEVICE, else the first found)")
     sub = p.add_subparsers(dest="cmd")
-    sp = sub.add_parser("status", help="show every setting")
+    sp = sub.add_parser("status", help="show every setting", parents=[common])
     sp.add_argument("--json", action="store_true")
-    sp = sub.add_parser("get", help="print one or more settings")
+    sp = sub.add_parser("get", help="print one or more settings", parents=[common])
     sp.add_argument("names", nargs="+", metavar="NAME")
     sp.add_argument("--json", action="store_true")
-    sp = sub.add_parser("set", help="write settings and read them back")
+    sp = sub.add_parser("set", help="write settings and read them back", parents=[common])
     sp.add_argument("assignments", nargs="+", metavar="NAME=VALUE")
-    sp = sub.add_parser("sync-time", help="set the logger's clock from this computer")
+    sp = sub.add_parser("sync-time", help="set the logger's clock from this computer", parents=[common])
     sp.add_argument("--tz", metavar="OFFSET", help="UTC offset such as -08:00, utc or local (default: keep the logger's)")
-    sp = sub.add_parser("raw", help="send one AT command and print the reply")
+    sp = sub.add_parser("raw", help="send one AT command and print the reply", parents=[common])
     sp.add_argument("command")
     sp.add_argument("--encoding", default="ascii", help="ascii (default) or gb2312 for shipment text")
-    sp = sub.add_parser("action", help="device actions: " + ", ".join(ACTIONS))
+    sp = sub.add_parser("action", help="device actions: " + ", ".join(ACTIONS), parents=[common])
     sp.add_argument("name", choices=sorted(ACTIONS))
     sp.add_argument("--yes", action="store_true", help="really do it")
-    sub.add_parser("settings", help="list setting names and accepted values")
+    sub.add_parser("settings", help="list setting names and accepted values", parents=[common])
     # argparse takes "--tz -09:30" as two options; bind the value to the flag.
     argv = list(sys.argv[1:] if argv is None else argv)
     for i in range(len(argv) - 1):

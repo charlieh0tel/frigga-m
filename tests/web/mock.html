@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<!--
+  The real page, docs/index.html, against the mock logger in mock-hid.js:
+  for trying the page and taking screenshots without hardware.  Serve the
+  repo root and open this file:
+
+    python3 -m http.server 8000
+    http://localhost:8000/tests/web/mock.html
+
+  Click "Connect logger"; the mock is always granted.  In the console,
+  mockState holds the logger's values, mockLog every command and reply, and
+  mockState.crosstalk = N appends a foreign reply to the next N replies and
+  mockState.swapped = N replaces them with it.
+-->
+<meta charset="utf-8">
+<title>Frigga logger configurator (mock)</title>
+<script src="mock-hid.js"></script>
+<script>
+  // Replaces this document with docs/index.html, resolved from docs/.  The
+  // window, and so the mock navigator.hid, survives document.open().
+  const PAGE = "../../docs/index.html";
+  fetch(PAGE)
+    .then((response) => response.text())
+    .then((html) => {
+      const base = `<base href="${new URL(PAGE, location.href).href}">`;
+      document.open();
+      document.write(html.replace("<head>", `<head>\n${base}`));
+      document.close();
+    });
+</script>

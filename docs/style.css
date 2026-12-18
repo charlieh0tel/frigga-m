@@ -167,6 +167,30 @@ button:disabled {
   resize: vertical;
 }
 
+.row .alarm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.6rem;
+  align-items: center;
+}
+
+.row .alarm label {
+  padding-top: 0;
+  font-weight: normal;
+}
+
+.row .alarm input.limit {
+  width: 6rem;
+}
+
+.row .alarm input[type="checkbox"] {
+  width: auto;
+}
+
+.row input:disabled {
+  opacity: 0.5;
+}
+
 .row .hint,
 .row .message {
   grid-column: 2 / 4;
@@ -188,9 +212,12 @@ button:disabled {
 }
 
 .row .revert {
-  visibility: hidden;
   font-size: 0.85rem;
   padding: 0.2rem 0.5rem;
+}
+
+.row .revert {
+  visibility: hidden;
 }
 
 .row.staged .revert {

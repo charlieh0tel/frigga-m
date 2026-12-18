@@ -17,6 +17,7 @@ use crate::settings::timezone;
 use crate::text::Encoding;
 use crate::transport::Logger;
 use crate::tui;
+use crate::units::TempUnit;
 use crate::units::UtcOffset;
 
 const NAME_WIDTH: usize = 15;
@@ -31,6 +32,9 @@ pub(crate) struct Args {
     /// Logger to use: HID path or serial number (default: $FRIGGA_DEVICE, else the first found)
     #[arg(long, global = true)]
     device: Option<String>,
+    /// Show temperatures in Fahrenheit, and read bare typed ones as Fahrenheit
+    #[arg(short = 'F', long, global = true)]
+    fahrenheit: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -115,16 +119,21 @@ impl Action {
 
 pub(crate) fn run(args: Args) -> Result<ExitCode> {
     let command = args.command.unwrap_or(Command::Status { json: false });
+    let unit = if args.fahrenheit {
+        TempUnit::Fahrenheit
+    } else {
+        TempUnit::Celsius
+    };
     if let Command::Settings = command {
         return Ok(list_settings());
     }
     let logger = Logger::open(args.device.as_deref())?;
     match command {
-        Command::Status { json } => status(&logger, json),
-        Command::Get { names, json } => get(&logger, &names, json),
-        Command::Set { assignments } => set(&logger, &assignments),
+        Command::Status { json } => status(&logger, json, unit),
+        Command::Get { names, json } => get(&logger, &names, json, unit),
+        Command::Set { assignments } => set(&logger, &assignments, unit),
         Command::SyncTime { tz } => sync_time(&logger, tz.as_deref()),
-        Command::Tui => tui::run(&logger).map(|()| ExitCode::SUCCESS),
+        Command::Tui => tui::run(&logger, unit).map(|()| ExitCode::SUCCESS),
         Command::Raw { command, encoding } => {
             let reply = logger.command(&command, encoding)?;
             println!("{reply}");
@@ -148,7 +157,7 @@ fn print_json(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-fn status(logger: &Logger, json: bool) -> Result<ExitCode> {
+fn status(logger: &Logger, json: bool, unit: TempUnit) -> Result<ExitCode> {
     let state = State::read(logger, None)?;
     if json {
         print_json(&state.to_json(None))?;
@@ -159,7 +168,7 @@ fn status(logger: &Logger, json: bool) -> Result<ExitCode> {
                     "{:<NAME_WIDTH$} {:<LABEL_WIDTH$} {}",
                     setting.name,
                     setting.label,
-                    setting.display(value, &state)
+                    setting.display(value, unit)
                 );
             }
         }
@@ -167,7 +176,7 @@ fn status(logger: &Logger, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn get(logger: &Logger, names: &[String], json: bool) -> Result<ExitCode> {
+fn get(logger: &Logger, names: &[String], json: bool, unit: TempUnit) -> Result<ExitCode> {
     let settings = names
         .iter()
         .map(|name| find(name).with_context(|| format!("unknown setting {name:?} {SETTINGS_HINT}")))
@@ -181,7 +190,7 @@ fn get(logger: &Logger, names: &[String], json: bool) -> Result<ExitCode> {
                 eprintln!("{}: not supported by this logger", setting.name);
                 ok = false;
             }
-            Some(value) if !json => println!("{}", setting.display(value, &state)),
+            Some(value) if !json => println!("{}", setting.display(value, unit)),
             Some(_) => {}
         }
     }
@@ -206,7 +215,7 @@ fn print_outcomes(outcomes: &[Outcome], with_names: bool) -> ExitCode {
     exit_code(outcomes.iter().all(|outcome| outcome.ok))
 }
 
-fn set(logger: &Logger, assignments: &[String]) -> Result<ExitCode> {
+fn set(logger: &Logger, assignments: &[String], unit: TempUnit) -> Result<ExitCode> {
     let mut changes = Changes::new();
     for assignment in assignments {
         let Some((setting, text)) = assignment
@@ -218,15 +227,14 @@ fn set(logger: &Logger, assignments: &[String]) -> Result<ExitCode> {
         if !setting.writable() {
             bail!("{} is read-only", setting.name);
         }
-        let value = setting.parse(text).context(setting.name)?;
+        let value = setting.parse(text, unit).context(setting.name)?;
         changes.insert(setting.name, value);
     }
     let mut state = State::read(logger, None)?;
     if let Some(name) = changes.keys().find(|name| state.get(name).is_none()) {
         bail!("{name} is not supported by this logger");
     }
-    state.merged(&changes).check_limits()?;
-    Ok(print_outcomes(&state.apply(logger, &changes), true))
+    Ok(print_outcomes(&state.apply(logger, &changes, unit), true))
 }
 
 fn sync_time(logger: &Logger, tz: Option<&str>) -> Result<ExitCode> {
@@ -241,7 +249,7 @@ fn sync_time(logger: &Logger, tz: Option<&str>) -> Result<ExitCode> {
         .into_iter()
         .collect();
     Ok(print_outcomes(
-        &State::default().apply(logger, &changes),
+        &State::default().apply(logger, &changes, TempUnit::default()),
         false,
     ))
 }

@@ -18,3 +18,14 @@ jobs:
     with:
       check-args: "--all-targets"
       build-deps: "libudev-dev"
+
+  web:
+    # The web page's logic against a mock logger, on the runner's node.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: node --test tests/web/*.test.mjs

@@ -32,6 +32,7 @@ use crate::settings::Value;
 use crate::settings::staged_form;
 use crate::settings::timezone;
 use crate::transport::Logger;
+use crate::units::TempUnit;
 
 const HELP: &str = "Up/Down move  Enter edit  t sync clock  u undo  w write  r reload  q quit";
 const LABEL_WIDTH: usize = 22;
@@ -41,6 +42,8 @@ const HEADER_SETTINGS: [&str; 2] = ["model", "serial"];
 const INFO_SEPARATOR: &str = "   ";
 /// Rows for the info line; it wraps on narrow terminals.
 const INFO_LINES: u16 = 2;
+/// Rows for the selected setting's hint, which also wraps.
+const HINT_LINES: u16 = 2;
 const UNKNOWN: &str = "?";
 
 /// What keystrokes currently mean.
@@ -77,6 +80,8 @@ enum Flow {
 /// Editor state.
 struct App<'a> {
     logger: &'a Logger,
+    /// Unit temperatures are shown and typed in.
+    unit: TempUnit,
     /// What the logger last reported.
     state: State,
     /// Edits not yet written.
@@ -90,17 +95,18 @@ struct App<'a> {
     busy: Option<&'static str>,
 }
 
-pub(crate) fn run(logger: &Logger) -> Result<()> {
+pub(crate) fn run(logger: &Logger, unit: TempUnit) -> Result<()> {
     let mut terminal = ratatui::init();
-    let result = App::new(logger).run(&mut terminal);
+    let result = App::new(logger, unit).run(&mut terminal);
     ratatui::restore();
     result
 }
 
 impl<'a> App<'a> {
-    fn new(logger: &'a Logger) -> Self {
+    fn new(logger: &'a Logger, unit: TempUnit) -> Self {
         Self {
             logger,
+            unit,
             state: State::default(),
             staged: Changes::new(),
             rows: Vec::new(),
@@ -177,7 +183,7 @@ impl<'a> App<'a> {
 
     fn write(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         self.show_busy(terminal, "Writing...")?;
-        let outcomes = self.state.apply(self.logger, &self.staged);
+        let outcomes = self.state.apply(self.logger, &self.staged, self.unit);
         let failures: Vec<String> = outcomes
             .iter()
             .filter(|outcome| !outcome.ok)
@@ -215,22 +221,14 @@ impl<'a> App<'a> {
             self.message = Message::None;
             return;
         }
-        let initial = match current {
-            Value::Clock(clock) => offset_text(clock.offset.to_string()),
-            Value::Offset(offset) => offset_text(offset.to_string()),
-            Value::Duration(seconds) => seconds.to_string(),
-            Value::Temperature(tenths) => format!("{:.1}", tenths.celsius()),
-            Value::Integer(n) | Value::Choice(n) => n.to_string(),
-            Value::Text(text) | Value::Info(text) => text,
-        };
-        self.mode = Mode::Edit(initial);
+        self.mode = Mode::Edit(setting.edit_text(&current, self.unit));
     }
 
     fn finish_edit(&mut self, text: &str) {
         let Some(setting) = self.selected() else {
             return;
         };
-        match setting.parse(text) {
+        match setting.parse(text, self.unit) {
             Ok(value) => {
                 self.stage(setting, value);
                 self.message = Message::None;
@@ -334,8 +332,6 @@ impl<'a> App<'a> {
             KeyCode::Char('w') => {
                 if self.staged.is_empty() {
                     self.message = Message::Info("Nothing to write.".to_owned());
-                } else if let Err(problem) = self.state.merged(&self.staged).check_limits() {
-                    self.message = Message::Error(problem.to_string());
                 } else {
                     let question = format!(
                         "Write {} change(s) to the logger? [y/N] ",
@@ -369,7 +365,7 @@ impl<'a> App<'a> {
             Constraint::Length(INFO_LINES),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(HINT_LINES),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -391,7 +387,7 @@ impl<'a> App<'a> {
                 Some(format!(
                     "{}: {}",
                     setting.label,
-                    setting.display(value, &self.state)
+                    setting.display(value, self.unit)
                 ))
             })
             .collect::<Vec<_>>()
@@ -403,15 +399,16 @@ impl<'a> App<'a> {
             info,
         );
 
-        let view = self.state.merged(&self.staged);
         let items: Vec<ListItem> = self
             .rows
             .iter()
             .map(|setting| {
                 let staged = self.staged.get(setting.name);
                 let text = match staged.or_else(|| self.state.get(setting.name)) {
-                    Some(value) if staged.is_some() => setting.display(&staged_form(value), &view),
-                    Some(value) => setting.display(value, &view),
+                    Some(value) if staged.is_some() => {
+                        setting.display(&staged_form(value), self.unit)
+                    }
+                    Some(value) => setting.display(value, self.unit),
                     None => String::new(),
                 };
                 let mark = if staged.is_some() { STAGED_MARK } else { " " };
@@ -428,7 +425,10 @@ impl<'a> App<'a> {
 
         if let Some(setting) = self.selected() {
             let text = format!(" {}: {}", setting.name, setting.hint());
-            frame.render_widget(Paragraph::new(text).style(dim), hint);
+            frame.render_widget(
+                Paragraph::new(text).style(dim).wrap(Wrap { trim: true }),
+                hint,
+            );
         }
 
         let pending = if self.staged.is_empty() {
@@ -489,11 +489,6 @@ impl<'a> App<'a> {
             }
         }
     }
-}
-
-/// Drops "UTC" from a formatted offset, leaving "+08:00".
-fn offset_text(formatted: String) -> String {
-    formatted.trim_start_matches("UTC").to_owned()
 }
 
 /// The longest end of `text` that fits in `width` columns.

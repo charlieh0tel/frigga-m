@@ -27,6 +27,10 @@ affiliated with Frigga.
   gap (vendor uses 150 ms).
 - Text is ASCII, except shipment fields, which are GB2312.
 - One command at a time; wait for the reply.
+- Replies carry no request ID.  Only the echo, where the reply has one
+  (see below), ties a reply to its command.  Two host programs sending
+  at once get replies mixed together (seen: `AT+GETSN:` answered
+  `AT+GETSN:M5010282;AT+GETHIGHT2:0`).
 - Unsupported or unknown command: no reply.  Vendor times out after
   1.5 s and retries up to 3 times.
 - Successful set: reply `OK`, except the silent sets below.
@@ -49,17 +53,36 @@ Exchange:
 
 ## Reply shapes (verified)
 
+Every get on M2D#V1#1, as the logger answers it:
+
 | Command | Reply |
 | --- | --- |
-| `AT+GETSN:` | `AT+GETSN:M5010282;` |
-| `AT+GETMULTID:UNIT:` | `UNIT:1` |
-| `AT+GETTIME:` | `20261218022935TZ:0` |
 | `AT+GETDEVTYPE:` | `M2D#V1#1` |
+| `AT+GETSN:` | `AT+GETSN:M5010282;` |
+| `AT+GETMODE:` | `AT+GETMODE:5;` |
+| `AT+GETBATVOL:` | `AT+GETBATVOL:3` |
+| `AT+GETMULTID:EXPTIME:` | `EXPTIME:1798732800` |
+| `AT+GETMULTID:BootMode:` | `BootMode:0` |
+| `AT+GETMULTID:BootTime:` | `BootTime:0` |
+| `AT+GETTIME:` | `20261217211022TZ:-800` |
+| `AT+GETTEMPPERIOD:` | `AT+GETTEMPPERIOD:60;` |
+| `AT+GETDSTARTTIME:` | `AT+GETDSTARTTIME:300;` |
+| `AT+GETMULTID:UNIT:` | `UNIT:1` |
+| `AT+GETHIGHTEMP:` | `AT+GETHIGHTEMP:50;` |
+| `AT+GETLOWTEMP:` | `AT+GETLOWTEMP:6;` |
+| `AT+GETHIGHT2:` (and `LOWT2`, `HIGHT3`, `LOWT3`) | `AT+GETHIGHT2:0;` |
+| `AT+KEYSTOPENABLEGET:` | `AT+KEYSTOPENABLEGET:0;` |
+| `AT+GETMULTID:MULTON:` | `AT+GETMULTID:MULTON:1;` |
+| `AT+GETMULTID:SLEEPTIME:` | `SLEEPTIME:5` |
+| `AT+GETPDFLAN:` | `AT+GETPDFLAN:1;` |
+| `AT+GETMULTID:SID:` | `AT+GETMULTID:SID:fridge` |
+| `AT+GETMULTID:SD1:` (to `SD7`) | `AT+GETMULTID:SD1:  ;` |
 | `AT+SETTEMPPERIOD:600` | `OK` |
 
-Value: strip the echoed command if present, else strip through the
-first `:`; drop one trailing `;`.  `GETTIME` and `GETDEVTYPE` replies
-are taken whole.
+Four shapes: full echo with `;`, full echo without `;`, partial echo
+(the command after `AT+GETMULTID:`), and no echo.  Value: strip the
+echoed command if present, else strip through the first `:`; drop one
+trailing `;`.  `GETTIME` and `GETDEVTYPE` replies are taken whole.
 
 ## Commands for M2D#V1#1
 
@@ -73,7 +96,7 @@ read back, and restored.
 | Clock + zone | `AT+GETTIME:` | `AT+SETTIMEZONE:<time>TZ:<zone>` | see below | |
 | Display unit | `AT+GETMULTID:UNIT:` | `AT+SETMULTID:UNIT:<n>` | 0 C, 1 F | |
 | High alarm | `AT+GETHIGHTEMP:` | `AT+SETHIGHTEMP:<n>` | 0.1 deg C | yes, silent |
-| Low alarm | `AT+GETLOWTEMP:` | `AT+SETLOWTEMP:<n>` | 0.1 deg C | |
+| Low alarm | `AT+GETLOWTEMP:` | `AT+SETLOWTEMP:<n>` | 0.1 deg C | yes |
 | Alarm 2 high/low | `AT+GETHIGHT2:` `AT+GETLOWT2:` | `AT+SETHIGHT2:` `AT+SETLOWT2:` | 0.1 deg C | |
 | Alarm 3 high/low | `AT+GETHIGHT3:` `AT+GETLOWT3:` | `AT+SETHIGHT3:` `AT+SETLOWT3:` | 0.1 deg C | |
 | Stop by button | `AT+KEYSTOPENABLEGET:` | `AT+KEYSTOPENABLESET:<n>` | 0/1 | yes |
@@ -115,6 +138,11 @@ Actions (not tested):
   Vendor converts F input with `round((F - 32) / 1.8 * 10)`.
   Vendor UI range -30..70 C (-40..80 C on M1E/M2E); requires
   high > low.
+- Alarm off: the vendor's report treats high = low = 0 as no alarm.
+  The vendor setup screen has no off switch.  The logger accepts
+  high = low = 0 (verified); alarms 2 and 3 read 0 / 0 as shipped.
+- The logger does not check high > low: `AT+SETLOWT2:20` while the
+  high limit is 0 replies `OK` (verified).
 - Clock: `YYYYMMDDHHMMSS` is wall time in the given zone, not UTC.
   Zone on set: `TZ:0800`, `TZ:-0930`, `TZ:0000`.  On get, leading
   zeros are dropped: `TZ:0`, `TZ:800`, `TZ:-930`.  Clock and zone are
@@ -171,7 +199,8 @@ Verified: step 2 alone, in silent state, changes values as read back.
 - Whether settings persist across unplug without them.
 - Whether settings can be written while recording.
 - `BootMode` / `BootTime` values.
-- Alarm 2 / 3 semantics; whether 0 means disabled.
+- Alarm 2 / 3 semantics.
+- Whether the logger skips alarming when high = low = 0.
 - Battery level scale.
 - Expiry reads 2026-12-31 16:00 UTC; certificate says 09/2028.
 - Vendor shipment note split.

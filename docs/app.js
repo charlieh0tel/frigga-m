@@ -1,22 +1,26 @@
 // Page logic: connect over WebHID, show and stage settings, write them.
 
 import {
+  ALARM_OFF,
+  CELSIUS,
   DEVICE_FILTERS,
   SETTINGS,
   Logger,
   applyChanges,
-  checkLimits,
   gbLength,
+  isAlarm,
+  isAlarmOff,
   isClock,
   isNote,
-  isTemp,
   isText,
   readSettings,
 } from "./frigga.js";
 
 const CLOCK_TICK_MS = 1000;
-const UNIT_FAHRENHEIT = 1;
 const BUTTON_IDS = ["connect", "sync-clock", "reload", "write"];
+const CONNECT_LABEL = "Connect logger";
+const DISCONNECT_LABEL = "Disconnect";
+const MISSING_LIMITS = "enter both a low and a high limit";
 
 const $ = (id) => document.getElementById(id);
 
@@ -26,8 +30,12 @@ const ui = {
   state: {}, // setting name -> raw value read from the logger (null: unsupported)
   staged: {}, // setting name -> raw value waiting to be written
   errors: {}, // setting name -> parse error for the text in its field
-  rows: {}, // setting name -> {row, field, message, counter} DOM nodes
-  displayUnit: "C", // unit for temperature fields: "C" or "F"
+  // setting name -> its row: {row, message} DOM nodes, plus {field,
+  // counter} for most settings or, for alarms, {on, low, high, symbol}
+  // (the "On" checkbox, the limit inputs and their unit) and saved, the
+  // [low, high] texts from before "On" was unchecked, or null.
+  rows: {},
+  tempUnit: CELSIUS, // temperatures are shown in, and bare ones typed in, this unit
   clockSync: false, // true when the clock should be written even if the zone is unchanged
   busy: false,
 };
@@ -49,10 +57,20 @@ function setStatus(text, error = false) {
   $("status").classList.toggle("error", error);
 }
 
+// Enables a row's controls unless busy; an alarm's limits only while "On".
+function enableRow(entry) {
+  if (!entry.on) {
+    entry.field.disabled = ui.busy;
+    return;
+  }
+  entry.on.disabled = ui.busy;
+  for (const input of [entry.low, entry.high]) input.disabled = ui.busy || !entry.on.checked;
+}
+
 function setBusy(busy) {
   ui.busy = busy;
   for (const id of BUTTON_IDS) $(id).disabled = busy;
-  for (const { field } of Object.values(ui.rows)) field.disabled = busy;
+  for (const entry of Object.values(ui.rows)) enableRow(entry);
   if (!busy) updateWriteButton();
 }
 
@@ -72,17 +90,6 @@ const clockSetting = SETTINGS.find(isClock);
 const writableSettings = () => SETTINGS.filter((s) => s.writable && ui.state[s.name] != null);
 const currentOrStaged = (name) => (name in ui.staged ? ui.staged[name] : ui.state[name]);
 
-// State as it will be after writing; the clock keeps its read value.
-function stagedView() {
-  const view = { ...ui.state };
-  for (const [name, raw] of Object.entries(ui.staged)) if (name !== clockSetting.name) view[name] = raw;
-  return view;
-}
-
-function editText(s, raw) {
-  return isTemp(s) ? s.editText(raw, ui.displayUnit) : s.editText(raw, ui.state);
-}
-
 // --------------------------------------------------------------------------
 // Rendering
 // --------------------------------------------------------------------------
@@ -92,7 +99,7 @@ function renderInfo() {
   $("info").replaceChildren(
     ...shown.flatMap((s) => [
       el("dt", { textContent: s.label }),
-      el("dd", { textContent: s.format(ui.state[s.name], ui.state), id: `info-${s.name}` }),
+      el("dd", { textContent: s.format(ui.state[s.name], ui.tempUnit), id: `info-${s.name}` }),
     ]),
   );
 }
@@ -100,7 +107,7 @@ function renderInfo() {
 function tickClock() {
   const node = $(`info-${clockSetting.name}`);
   const raw = ui.state[clockSetting.name];
-  if (node && raw) node.textContent = clockSetting.format(raw, ui.state);
+  if (node && raw) node.textContent = clockSetting.format(raw, ui.tempUnit);
 }
 
 function fieldFor(s) {
@@ -115,11 +122,35 @@ function fieldFor(s) {
   return el("input", { type: "text", spellcheck: false });
 }
 
+// An alarm's controls: an "On" checkbox and Low and High inputs.  Returns
+// the field to put in the row and its part of the row's entry.
+function alarmField(s, id) {
+  const limitInput = (which) => el("input", { type: "text", spellcheck: false, className: "limit", id: `${id}-${which}` });
+  const on = el("input", { type: "checkbox", id });
+  const [low, high] = [limitInput("low"), limitInput("high")];
+  const symbol = el("span", { className: "symbol" });
+  const field = el("div", { className: "alarm" }, [
+    el("label", { className: "on" }, [on, " On"]),
+    el("label", { htmlFor: low.id, textContent: "Low" }),
+    low,
+    el("label", { htmlFor: high.id, textContent: "High" }),
+    high,
+    symbol,
+  ]);
+  on.addEventListener("change", () => onToggle(s));
+  for (const input of [low, high]) input.addEventListener("input", () => onEdit(s));
+  return [field, { on, low, high, symbol, saved: null }];
+}
+
 function renderSettings() {
   ui.rows = {};
   const rows = writableSettings().map((s) => {
     const id = `field-${s.name}`;
-    const field = Object.assign(fieldFor(s), { id });
+    const [field, controls] = isAlarm(s) ? alarmField(s, id) : [Object.assign(fieldFor(s), { id }), {}];
+    if (!isAlarm(s)) {
+      controls.field = field;
+      field.addEventListener(s.choices ? "change" : "input", () => onEdit(s));
+    }
     const counter = isText(s) ? el("span", { className: "counter" }) : null;
     const message = el("span", { className: "message" });
     const revert = el("button", { type: "button", className: "revert", textContent: "Revert" });
@@ -132,8 +163,7 @@ function renderSettings() {
       hint,
       message,
     ]);
-    ui.rows[s.name] = { row, field, message, counter };
-    field.addEventListener(s.choices ? "change" : "input", () => onEdit(s));
+    ui.rows[s.name] = { row, message, counter, ...controls };
     revert.addEventListener("click", () => revertSetting(s));
     fillField(s);
     return row;
@@ -141,22 +171,37 @@ function renderSettings() {
   $("settings").replaceChildren(...rows);
 }
 
-function fillField(s) {
+// Shows an alarm's current or staged value in the chosen unit.
+function fillAlarm(s) {
+  const entry = ui.rows[s.name];
   const raw = currentOrStaged(s.name);
-  ui.rows[s.name].field.value = s.choices ? String(raw) : editText(s, raw);
+  entry.on.checked = !isAlarmOff(raw);
+  [entry.low.value, entry.high.value] = entry.on.checked ? s.limitTexts(raw, ui.tempUnit) : ["", ""];
+  enableRow(entry);
+}
+
+function fillField(s) {
+  if (isAlarm(s)) {
+    ui.rows[s.name].saved = null;
+    fillAlarm(s);
+  } else {
+    const raw = currentOrStaged(s.name);
+    ui.rows[s.name].field.value = s.choices ? String(raw) : s.editText(raw, ui.tempUnit);
+  }
   delete ui.errors[s.name];
   refreshRow(s);
 }
 
 function refreshRow(s) {
-  const { row, field, message, counter } = ui.rows[s.name];
+  const { row, field, message, counter, symbol } = ui.rows[s.name];
   const staged = s.name in ui.staged;
   const error = ui.errors[s.name];
   row.classList.toggle("staged", staged);
   row.classList.toggle("invalid", Boolean(error));
   if (error) message.textContent = error;
-  else if (staged) message.textContent = `will write: ${s.formatStaged(ui.staged[s.name], stagedView())}`;
+  else if (staged) message.textContent = `will write: ${s.formatStaged(ui.staged[s.name], ui.tempUnit)}`;
   else message.textContent = "";
+  if (symbol) symbol.textContent = s.symbol(ui.tempUnit);
   if (counter) {
     try {
       counter.textContent = `(${gbLength(field.value)} bytes)`;
@@ -175,8 +220,8 @@ function updateWriteButton() {
 function renderAll() {
   renderInfo();
   renderSettings();
-  for (const input of document.querySelectorAll('input[name="display-unit"]')) {
-    input.checked = input.value === ui.displayUnit;
+  for (const input of document.querySelectorAll('input[name="temp-unit"]')) {
+    input.checked = input.value === ui.tempUnit;
   }
   updateWriteButton();
 }
@@ -192,25 +237,47 @@ function stage(s, raw) {
   else ui.staged[s.name] = raw;
 }
 
+// The raw value a row's controls stand for; throws if they are invalid.
+function typedValue(s) {
+  const entry = ui.rows[s.name];
+  if (!isAlarm(s)) return s.parse(entry.field.value, ui.tempUnit);
+  if (!entry.on.checked) return ALARM_OFF;
+  const [low, high] = [entry.low.value, entry.high.value];
+  if (!low.trim() || !high.trim()) throw new RangeError(MISSING_LIMITS);
+  return s.parseLimits(low, high, ui.tempUnit);
+}
+
 function onEdit(s) {
-  const text = ui.rows[s.name].field.value;
   try {
-    const raw = isTemp(s) ? s.parse(text, ui.displayUnit) : s.parse(text);
+    stage(s, typedValue(s));
     delete ui.errors[s.name];
-    stage(s, raw);
   } catch (err) {
     ui.errors[s.name] = err.message;
     delete ui.staged[s.name];
   }
   refreshRow(s);
-  // Staged temperature messages are shown in the logger's display unit.
-  if (s.name === "unit") for (const t of writableSettings().filter(isTemp)) refreshRow(t);
   updateWriteButton();
 }
 
+// Unchecking an alarm's "On" stages off and keeps the limits typed so far;
+// checking it again brings them back.
+function onToggle(s) {
+  const entry = ui.rows[s.name];
+  const { low, high } = entry;
+  if (entry.on.checked) {
+    [low.value, high.value] = entry.saved ?? ["", ""];
+    entry.saved = null;
+  } else {
+    entry.saved = [low.value, high.value];
+    low.value = high.value = "";
+  }
+  enableRow(entry);
+  onEdit(s);
+}
+
 function revertSetting(s) {
-  delete ui.staged[s.name];
   if (isClock(s)) ui.clockSync = false;
+  delete ui.staged[s.name];
   fillField(s);
   updateWriteButton();
 }
@@ -224,10 +291,23 @@ function syncClock() {
   setStatus("Clock will be set from this computer when you write.");
 }
 
-function setDisplayUnit(unit) {
-  ui.displayUnit = unit;
-  for (const s of writableSettings().filter(isTemp)) {
-    if (!ui.errors[s.name]) ui.rows[s.name].field.value = editText(s, currentOrStaged(s.name));
+// Shows temperatures in unit, and reads bare typed ones as unit from now on.
+function setTempUnit(unit) {
+  const before = ui.tempUnit;
+  ui.tempUnit = unit;
+  for (const s of writableSettings().filter(isAlarm)) {
+    const entry = ui.rows[s.name];
+    if (entry.saved) {
+      try {
+        entry.saved = s.limitTexts(s.parseLimits(...entry.saved, before), unit);
+      } catch {
+        // Kept as typed; checked again when "On" is.
+      }
+    }
+    // Valid limits are converted; invalid ones are checked again in unit.
+    if (ui.errors[s.name]) onEdit(s);
+    else fillAlarm(s);
+    refreshRow(s);
   }
 }
 
@@ -242,7 +322,6 @@ async function load() {
     const state = await readSettings(ui.logger, (s) => setStatus(`Reading ${s.label.toLowerCase()}...`));
     if (state.model == null) throw new Error("the device did not answer; is it a Frigga logger?");
     Object.assign(ui, { state, staged: {}, errors: {}, clockSync: false });
-    ui.displayUnit = state.unit === UNIT_FAHRENHEIT ? "F" : "C";
     $("device").hidden = false;
     $("intro").hidden = true;
     renderAll();
@@ -258,6 +337,7 @@ async function attach(device) {
   if (ui.logger?.device === device) return;
   try {
     ui.logger = await Logger.open(device);
+    $("connect").textContent = DISCONNECT_LABEL;
   } catch (err) {
     setStatus(`Could not open the logger: ${err.message}  Another program may be using it, or the OS may not allow access.`, true);
     return;
@@ -267,6 +347,7 @@ async function attach(device) {
 
 function detach() {
   Object.assign(ui, { logger: null, state: {}, staged: {}, errors: {}, rows: {} });
+  $("connect").textContent = CONNECT_LABEL;
   $("device").hidden = true;
   $("intro").hidden = false;
   $("results").replaceChildren();
@@ -284,11 +365,16 @@ async function connect() {
     setStatus("No logger selected.");
     return;
   }
-  if (ui.logger && ui.logger.device !== devices[0]) {
-    await ui.logger.close().catch(() => {});
-    detach();
-  }
   await attach(devices[0]);
+}
+
+async function disconnect() {
+  const count = Object.keys(ui.staged).length;
+  if (count && !(await ask(`Discard ${plural(count, "unsaved change")} and disconnect?`, [], DISCONNECT_LABEL))) return;
+  const { logger } = ui;
+  detach();
+  await logger.close().catch(() => {});
+  setStatus("Disconnected.");
 }
 
 async function reload() {
@@ -302,21 +388,17 @@ async function write() {
     setStatus("Fix the fields marked in red first.", true);
     return;
   }
-  const after = stagedView();
-  const problem = checkLimits(after);
-  if (problem) {
-    setStatus(problem, true);
-    return;
-  }
   const lines = SETTINGS.filter((s) => s.name in ui.staged).map(
-    (s) => `${s.label}: ${s.format(ui.state[s.name], ui.state)} -> ${s.formatStaged(ui.staged[s.name], after)}`,
+    (s) => `${s.label}: ${s.format(ui.state[s.name], ui.tempUnit)} -> ${s.formatStaged(ui.staged[s.name], ui.tempUnit)}`,
   );
   if (!(await ask("Write these changes to the logger?", lines, "Write"))) return;
 
   setBusy(true);
   let results;
   try {
-    results = await applyChanges(ui.logger, ui.staged, ui.state, (s) => setStatus(`Writing ${s.label.toLowerCase()}...`));
+    results = await applyChanges(ui.logger, ui.staged, ui.state, ui.tempUnit, (s) =>
+      setStatus(`Writing ${s.label.toLowerCase()}...`),
+    );
   } catch (err) {
     setStatus(`Write failed: ${err.message}`, true);
     setBusy(false);
@@ -361,12 +443,12 @@ async function start() {
     return;
   }
   $("connect").hidden = false;
-  $("connect").addEventListener("click", connect);
+  $("connect").addEventListener("click", () => (ui.logger ? disconnect() : connect()));
   $("reload").addEventListener("click", reload);
   $("write").addEventListener("click", write);
   $("sync-clock").addEventListener("click", syncClock);
-  for (const input of document.querySelectorAll('input[name="display-unit"]')) {
-    input.addEventListener("change", () => setDisplayUnit(input.value));
+  for (const input of document.querySelectorAll('input[name="temp-unit"]')) {
+    input.addEventListener("change", () => setTempUnit(input.value));
   }
   $("settings").addEventListener("submit", (event) => event.preventDefault());
 

@@ -105,20 +105,37 @@ impl fmt::Display for Seconds {
     }
 }
 
+/// Unit temperatures are shown in, and that a bare typed number means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TempUnit {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
+
+impl TempUnit {
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Self::Celsius => "C",
+            Self::Fahrenheit => "F",
+        }
+    }
+}
+
 /// Temperature in tenths of a degree Celsius, the logger's native unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Tenths(pub(crate) i32);
 
 impl Tenths {
-    /// A bare number is Celsius; a trailing C or F (optionally after a
-    /// degree sign) picks the unit.
-    pub(crate) fn parse(text: &str) -> Result<Self, InvalidValue> {
+    /// A trailing C or F (optionally after a degree sign) picks the unit;
+    /// a bare number is in `unit`.
+    pub(crate) fn parse(text: &str, unit: TempUnit) -> Result<Self, InvalidValue> {
         let expected = || InvalidValue::new("expected a temperature such as 8, -18.5, 8C or 46.4F");
         let text = text.trim();
         let (number, fahrenheit) = match text.chars().last() {
             Some('f' | 'F') => (&text[..text.len() - 1], true),
             Some('c' | 'C') => (&text[..text.len() - 1], false),
-            _ => (text, false),
+            _ => (text, unit == TempUnit::Fahrenheit),
         };
         let number = number.trim_end();
         let number = number
@@ -138,18 +155,22 @@ impl Tenths {
         Ok(Self((celsius * TENTHS_PER_DEGREE).round_ties_even() as i32))
     }
 
-    pub(crate) fn celsius(self) -> f64 {
+    fn celsius(self) -> f64 {
         f64::from(self.0) / TENTHS_PER_DEGREE
     }
 
-    pub(crate) fn display(self, fahrenheit: bool) -> String {
-        let celsius = self.celsius();
-        if fahrenheit {
-            let degrees = celsius * FAHRENHEIT_PER_CELSIUS + FAHRENHEIT_AT_ZERO_CELSIUS;
-            format!("{degrees:.1} F ({celsius:.1} C)")
-        } else {
-            format!("{celsius:.1} C")
+    pub(crate) fn degrees(self, unit: TempUnit) -> f64 {
+        match unit {
+            TempUnit::Celsius => self.celsius(),
+            TempUnit::Fahrenheit => {
+                self.celsius() * FAHRENHEIT_PER_CELSIUS + FAHRENHEIT_AT_ZERO_CELSIUS
+            }
         }
+    }
+
+    /// Whole degrees with the unit, e.g. "-40 C".
+    pub(crate) fn show(self, unit: TempUnit) -> String {
+        format!("{:.0} {}", self.degrees(unit), unit.symbol())
     }
 }
 
@@ -336,6 +357,7 @@ mod tests {
 
     use super::Clock;
     use super::Seconds;
+    use super::TempUnit;
     use super::Tenths;
     use super::UtcOffset;
 
@@ -353,19 +375,70 @@ mod tests {
         assert_eq!(Seconds(90_061).to_string(), "1d1h1m1s");
     }
 
+    /// Close enough for converted degrees.
+    const DEGREES_TOLERANCE: f64 = 1e-9;
+
     #[test]
     fn temperatures() {
-        assert_eq!(Tenths::parse("8").unwrap(), Tenths(80));
-        assert_eq!(Tenths::parse("-18.5").unwrap(), Tenths(-185));
-        assert_eq!(Tenths::parse("8C").unwrap(), Tenths(80));
-        assert_eq!(Tenths::parse("46.4F").unwrap(), Tenths(80));
-        assert_eq!(Tenths::parse("86 \u{b0}F").unwrap(), Tenths(300));
-        assert_eq!(Tenths::parse("+0.25").unwrap(), Tenths(2));
-        for bad in ["", "F", "1e3", "abc", "8K", ".5"] {
-            assert!(Tenths::parse(bad).is_err(), "{bad}");
+        let celsius = |text| Tenths::parse(text, TempUnit::Celsius);
+        assert_eq!(celsius("8").unwrap(), Tenths(80));
+        assert_eq!(celsius("-18.5").unwrap(), Tenths(-185));
+        assert_eq!(celsius("8C").unwrap(), Tenths(80));
+        assert_eq!(celsius("8 c").unwrap(), Tenths(80));
+        assert_eq!(celsius("46.4F").unwrap(), Tenths(80));
+        assert_eq!(celsius("86 \u{b0}F").unwrap(), Tenths(300));
+        assert_eq!(celsius("+0.25").unwrap(), Tenths(2));
+        for unit in [TempUnit::Celsius, TempUnit::Fahrenheit] {
+            for bad in ["", "F", "1e3", "abc", "8K", ".5", "8CF", "\u{b0}C"] {
+                assert!(Tenths::parse(bad, unit).is_err(), "{bad} {unit:?}");
+            }
         }
-        assert_eq!(Tenths(300).display(true), "86.0 F (30.0 C)");
-        assert_eq!(Tenths(-185).display(false), "-18.5 C");
+    }
+
+    #[test]
+    fn temperatures_in_fahrenheit() {
+        let fahrenheit = |text| Tenths::parse(text, TempUnit::Fahrenheit);
+        assert_eq!(fahrenheit("46.4").unwrap(), Tenths(80));
+        assert_eq!(fahrenheit("32").unwrap(), Tenths(0));
+        assert_eq!(fahrenheit("-40").unwrap(), Tenths(-400));
+        assert_eq!(fahrenheit("212 \u{b0}").unwrap(), Tenths(1000));
+        assert_eq!(fahrenheit("33").unwrap(), Tenths(6));
+        // A suffix overrides the chosen unit.
+        assert_eq!(fahrenheit("8C").unwrap(), Tenths(80));
+        assert_eq!(fahrenheit("-18.5 \u{b0}C").unwrap(), Tenths(-185));
+        assert_eq!(fahrenheit("46.4f").unwrap(), Tenths(80));
+    }
+
+    #[test]
+    fn temperature_units() {
+        assert_eq!(TempUnit::default(), TempUnit::Celsius);
+        assert_eq!(TempUnit::Celsius.symbol(), "C");
+        assert_eq!(TempUnit::Fahrenheit.symbol(), "F");
+        // (tenths, degrees C, degrees F)
+        let cases = [
+            (-400, -40.0, -40.0),
+            (0, 0.0, 32.0),
+            (-185, -18.5, -1.3),
+            (300, 30.0, 86.0),
+            (1000, 100.0, 212.0),
+        ];
+        for (tenths, celsius, fahrenheit) in cases {
+            let tenths = Tenths(tenths);
+            for (unit, expected) in [
+                (TempUnit::Celsius, celsius),
+                (TempUnit::Fahrenheit, fahrenheit),
+            ] {
+                let degrees = tenths.degrees(unit);
+                assert!(
+                    (degrees - expected).abs() < DEGREES_TOLERANCE,
+                    "{tenths:?} {unit:?}: {degrees}"
+                );
+            }
+        }
+        assert_eq!(Tenths(-400).show(TempUnit::Celsius), "-40 C");
+        assert_eq!(Tenths(-400).show(TempUnit::Fahrenheit), "-40 F");
+        assert_eq!(Tenths(800).show(TempUnit::Celsius), "80 C");
+        assert_eq!(Tenths(800).show(TempUnit::Fahrenheit), "176 F");
     }
 
     #[test]

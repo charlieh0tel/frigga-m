@@ -24,6 +24,13 @@ const MS_PER_MINUTE = SECONDS_PER_MINUTE * MS_PER_SECOND;
 const CLOCK_IN_SYNC_SECONDS = 3;
 const CLOCK_VERIFY_SECONDS = 5;
 const MIN_TEXT_BYTES = 2;
+const SET_OK = "OK";
+const QUERY_TERMINATOR = ";";
+// Every command starts with this; seeing it inside a reply value means
+// another program's reply got mixed in.
+const COMMAND_PREFIX = "AT+";
+// Tries per command when replies get mixed; the vendor app also tries 3 times.
+const ATTEMPTS = 3;
 
 // Set commands the firmware applies without replying (see PROTOCOL.md).
 const SILENT_SETS = new Set(["AT+SETDSTARTTIME:", "AT+SETHIGHTEMP:"]);
@@ -124,23 +131,50 @@ export class Logger {
     });
   }
 
+  // Like command, but resends while mixed(cmd, reply) says the reply has
+  // another command's reply mixed in.
+  async #checked(cmd, gb, mixed) {
+    let reply = "";
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+      reply = await this.command(cmd, gb);
+      if (!mixed(cmd, reply)) return reply;
+    }
+    throw new FriggaError(
+      `replies to ${cmd} keep mixing with another program's (last: ${JSON.stringify(reply)}); close it`,
+    );
+  }
+
   // Sends a GET command; resolves to its value, or null if unsupported.
   async query(cmd, gb = false) {
-    let reply = await this.command(cmd, gb);
-    if (reply === "") return null;
-    if (reply.startsWith(cmd)) reply = reply.slice(cmd.length);
-    else if (reply.includes(":")) reply = reply.slice(reply.indexOf(":") + 1);
-    return reply.endsWith(";") ? reply.slice(0, -1) : reply;
+    const reply = await this.#checked(cmd, gb, queryMixed);
+    return reply === "" ? null : queryValue(cmd, reply);
   }
 
   // Sends a SET command; throws unless the logger answers OK.  Some sets
   // take effect without any reply; for those silentOk accepts silence and
   // the caller relies on reading the value back.
   async send(cmd, gb = false, silentOk = false) {
-    const reply = await this.command(cmd, gb);
-    if (reply === "OK" || (silentOk && reply === "")) return;
+    const reply = await this.#checked(cmd, gb, (_, whole) => whole.includes(COMMAND_PREFIX));
+    if (reply === SET_OK || (silentOk && reply === "")) return;
     throw new FriggaError(`${cmd} -> ${reply || "no reply"}`);
   }
+}
+
+// True if a query reply is, or has mixed in, another command's reply: it
+// echoes a different command, or its value holds a command.
+function queryMixed(cmd, reply) {
+  return (
+    (reply.startsWith(COMMAND_PREFIX) && !reply.startsWith(cmd)) || queryValue(cmd, reply).includes(COMMAND_PREFIX)
+  );
+}
+
+// The value in a query reply: without the echoed command (or, when the
+// echo is partial, everything through the first ':') and one trailing ';'.
+function queryValue(cmd, reply) {
+  let value = reply;
+  if (value.startsWith(cmd)) value = value.slice(cmd.length);
+  else if (value.includes(":")) value = value.slice(value.indexOf(":") + 1);
+  return value.endsWith(QUERY_TERMINATOR) ? value.slice(0, -QUERY_TERMINATOR.length) : value;
 }
 
 // --------------------------------------------------------------------------
@@ -179,21 +213,31 @@ const FAHRENHEIT_SCALE = 1.8;
 const FAHRENHEIT_ZERO = 32;
 const TENTHS = 10;
 
-export const cToF = (c) => c * FAHRENHEIT_SCALE + FAHRENHEIT_ZERO;
+// Temperature units: the one temperatures are shown in, and that a bare
+// typed number means.
+export const CELSIUS = "C";
+export const FAHRENHEIT = "F";
 
-// Returns tenths of a degree C.  A bare number is in defaultUnit ("C" or "F").
-export function parseTemp(text, defaultUnit = "C") {
-  const m = /^\s*([+-]?\d+(?:\.\d+)?)\s*\u00b0?\s*([cCfF]?)\s*$/.exec(text);
-  if (!m) throw new RangeError("expected a temperature such as 8, -18.5, 8C or 46.4F");
-  const unit = (m[2] || defaultUnit).toUpperCase();
-  const value = Number(m[1]);
-  const celsius = unit === "F" ? (value - FAHRENHEIT_ZERO) / FAHRENHEIT_SCALE : value;
-  return Math.round(celsius * TENTHS);
+// Rounds halves to the even neighbor, as the CLI does.
+function roundTiesEven(x) {
+  const n = Math.round(x);
+  return n - x === 0.5 && n % 2 !== 0 ? n - 1 : n;
 }
 
-export function formatTemp(tenths, fahrenheit) {
-  const c = tenths / TENTHS;
-  return fahrenheit ? `${cToF(c).toFixed(1)} F (${c.toFixed(1)} C)` : `${c.toFixed(1)} C`;
+// Returns tenths of a degree C.  A trailing C or F picks the unit; a bare
+// number is in unit.
+export function parseTemp(text, unit = CELSIUS) {
+  const m = /^\s*([+-]?\d+(?:\.\d+)?)\s*\u00b0?\s*([cCfF]?)\s*$/.exec(text);
+  if (!m) throw new RangeError("expected a temperature such as 8, -18.5, 8C or 46.4F");
+  const value = Number(m[1]);
+  const celsius = (m[2].toUpperCase() || unit) === FAHRENHEIT ? (value - FAHRENHEIT_ZERO) / FAHRENHEIT_SCALE : value;
+  return roundTiesEven(celsius * TENTHS);
+}
+
+// Tenths of a degree C as degrees in unit.
+export function degrees(tenths, unit) {
+  const celsius = tenths / TENTHS;
+  return unit === FAHRENHEIT ? celsius * FAHRENHEIT_SCALE + FAHRENHEIT_ZERO : celsius;
 }
 
 export function localOffsetMinutes() {
@@ -273,20 +317,38 @@ function formatWall(ms) {
 // Settings
 // --------------------------------------------------------------------------
 
+// Typed and shown for an alarm that is off.
+export const OFF = "off";
+// Between the low and high limit of a typed or edited alarm.
+const RANGE_SEPARATOR = "..";
+// Between the low and high limit of a shown alarm.
+const RANGE_SHOWN = " .. ";
+const HUMIDITY_UNIT = "%RH";
+// Alarm limits the vendor app allows on any model, in tenths of a degree C.
+const MIN_ALARM_TENTHS = -400;
+const MAX_ALARM_TENTHS = 800;
+const MIN_HUMIDITY = 0;
+const MAX_HUMIDITY = 100;
+// Model-string prefix of humidity models: 'M', a digit, 'H'.
+const HUMIDITY_MODEL = /^M\dH/;
+
 // One configurable value.  "raw" is what read() returns and write() takes:
-// a number for most settings, a string for text, {wallMs, offset, readAt}
-// for the clock (or a bare offset when staged for writing).
+// a number for most settings, a string for text, {low, high} for alarms,
+// {wallMs, offset, readAt} for the clock (or a bare offset when staged for
+// writing).  unit, where taken, is the temperature unit (CELSIUS or
+// FAHRENHEIT) values are shown and typed in.
 class Setting {
   writable = true;
   choices = null; // [raw, label] pairs for enumerated settings
   hint = "";
+  humidityOnly = false; // true if only humidity models answer it
 
   constructor(name, label, get, set = null) {
     Object.assign(this, { name, label, get, set });
   }
 
-  supported(_devtype) {
-    return true;
+  supported(devtype) {
+    return !this.humidityOnly || HUMIDITY_MODEL.test(devtype ?? "");
   }
 
   async read(dev) {
@@ -305,16 +367,16 @@ class Setting {
     return String(raw);
   }
 
-  format(raw, _state) {
+  format(raw, _unit) {
     return String(raw);
   }
 
-  formatStaged(raw, state) {
-    return this.format(raw, state);
+  formatStaged(raw, unit) {
+    return this.format(raw, unit);
   }
 
   // Text to put in the edit field.
-  editText(raw, _state) {
+  editText(raw, _unit) {
     return String(raw);
   }
 
@@ -342,7 +404,8 @@ class IntSetting extends Setting {
   constructor(name, label, get, set, lo, hi, unit = "") {
     super(name, label, get, set);
     Object.assign(this, { lo, hi, unit });
-    this.hint = `${lo} to ${hi}${unit ? " " + unit : ""}`;
+    this.range = `${lo} to ${hi}${unit ? " " + unit : ""}`;
+    this.hint = this.range;
   }
 
   decode(value) {
@@ -352,7 +415,7 @@ class IntSetting extends Setting {
   parse(text) {
     if (!/^\s*[+-]?\d+\s*$/.test(text)) throw new RangeError("expected a whole number");
     const n = Number(text);
-    if (n < this.lo || n > this.hi) throw new RangeError(`must be ${this.hint}`);
+    if (n < this.lo || n > this.hi) throw new RangeError(`must be ${this.range}`);
     return n;
   }
 
@@ -408,42 +471,117 @@ class EnumSetting extends Setting {
   }
 }
 
-const TEMP_LO = -400;
-const TEMP_HI = 800;
+// Units and range of an alarm's limits: tenths of a degree C.
+const TEMPERATURE_SCALE = {
+  min: MIN_ALARM_TENTHS,
+  max: MAX_ALARM_TENTHS,
+  hint:
+    `${OFF}, or LOW${RANGE_SEPARATOR}HIGH; a bare number is in the chosen unit, ` +
+    `e.g. 2${RANGE_SEPARATOR}8, 35.6F${RANGE_SEPARATOR}46.4F, -25${RANGE_SEPARATOR}-18`,
 
-class TempSetting extends Setting {
-  hint = "degrees; bare number is in the display unit, e.g. 8, -18.5, 46.4F";
+  symbol: (unit) => unit,
 
-  constructor(name, label, get, set, lo = TEMP_LO, hi = TEMP_HI) {
-    super(name, label, get, set);
-    Object.assign(this, { lo, hi });
-  }
-
-  decode(value) {
-    return toInt(value);
-  }
-
-  parse(text, displayUnit = "C") {
-    const tenths = parseTemp(text, displayUnit);
-    if (tenths < this.lo || tenths > this.hi) {
-      throw new RangeError(`must be ${this.lo / TENTHS} to ${this.hi / TENTHS} C`);
+  // One limit as typed, in tenths.
+  parseLimit(text, unit) {
+    const tenths = parseTemp(text, unit);
+    if (tenths < this.min || tenths > this.max) {
+      const whole = (n) => `${degrees(n, unit).toFixed(0)} ${unit}`;
+      throw new RangeError(`limits must be ${whole(this.min)} to ${whole(this.max)}`);
     }
     return tenths;
+  },
+
+  limitText: (n, unit) => degrees(n, unit).toFixed(1),
+};
+
+// Units and range of an alarm's limits: percent relative humidity.
+const HUMIDITY_SCALE = {
+  min: MIN_HUMIDITY,
+  max: MAX_HUMIDITY,
+  hint: `${OFF}, or LOW${RANGE_SEPARATOR}HIGH ${HUMIDITY_UNIT} within ${MIN_HUMIDITY} to ${MAX_HUMIDITY}, e.g. 20${RANGE_SEPARATOR}80`,
+
+  symbol: () => HUMIDITY_UNIT,
+
+  parseLimit(text) {
+    if (!/^\s*[+-]?\d+\s*$/.test(text)) throw new RangeError("expected whole numbers");
+    const n = Number(text);
+    if (n < this.min || n > this.max) throw new RangeError(`limits must be ${this.min} to ${this.max} ${HUMIDITY_UNIT}`);
+    return n;
+  },
+
+  limitText: (n) => String(n),
+};
+
+// The logger has no alarm on/off switch: both limits 0 is off, as the
+// vendor's report treats it.
+export const ALARM_OFF = Object.freeze({ low: 0, high: 0 });
+export const isAlarmOff = (raw) => raw.low === ALARM_OFF.low && raw.high === ALARM_OFF.high;
+
+// An alarm: a low and a high limit, each with its own get and set command,
+// read and written together; raw is {low, high} in the scale's units.
+class AlarmSetting extends Setting {
+  // low and high are {get, set} commands; scale is TEMPERATURE_SCALE or
+  // HUMIDITY_SCALE.
+  constructor(name, label, low, high, scale) {
+    super(name, label, null);
+    Object.assign(this, { low, high, scale });
+    this.hint = scale.hint;
   }
 
-  format(raw, state) {
-    return formatTemp(raw, state.unit === 1);
+  // Both limits, or null if the logger does not answer either.
+  async read(dev) {
+    const low = await dev.query(this.low.get);
+    const high = await dev.query(this.high.get);
+    return low === null || high === null ? null : { low: toInt(low), high: toInt(high) };
   }
 
-  editText(raw, displayUnit = "C") {
-    const c = raw / TENTHS;
-    return (displayUnit === "F" ? cToF(c) : c).toFixed(1);
+  // Low then high; off is both 0.
+  async write(dev, raw) {
+    for (const [limit, n] of [
+      [this.low, raw.low],
+      [this.high, raw.high],
+    ]) {
+      await dev.send(limit.set + n, false, SILENT_SETS.has(limit.set));
+    }
   }
-}
 
-class HumiditySetting extends IntSetting {
-  supported(devtype) {
-    return /^M\dH/.test(devtype ?? "");
+  // "off" or "LOW..HIGH".
+  parse(text, unit = CELSIUS) {
+    if (text.trim().toLowerCase() === OFF) return ALARM_OFF;
+    const at = text.indexOf(RANGE_SEPARATOR);
+    if (at < 0) throw new RangeError(`expected ${OFF} or LOW${RANGE_SEPARATOR}HIGH`);
+    return this.parseLimits(text.slice(0, at), text.slice(at + RANGE_SEPARATOR.length), unit);
+  }
+
+  // The low and high limit, typed apart; low must be below high.
+  parseLimits(lowText, highText, unit = CELSIUS) {
+    const low = this.scale.parseLimit(lowText, unit);
+    const high = this.scale.parseLimit(highText, unit);
+    if (low >= high) throw new RangeError("low limit must be below high limit");
+    return { low, high };
+  }
+
+  // Unit symbol of the limits: "C", "F" or "%RH".
+  symbol(unit = CELSIUS) {
+    return this.scale.symbol(unit);
+  }
+
+  // The low and high limit as edit text in unit, e.g. ["2.0", "8.0"].
+  limitTexts(raw, unit) {
+    return [raw.low, raw.high].map((n) => this.scale.limitText(n, unit));
+  }
+
+  format(raw, unit = CELSIUS) {
+    if (isAlarmOff(raw)) return OFF;
+    return `${this.limitTexts(raw, unit).join(RANGE_SHOWN)} ${this.symbol(unit)}`;
+  }
+
+  editText(raw, unit = CELSIUS) {
+    return isAlarmOff(raw) ? OFF : this.limitTexts(raw, unit).join(RANGE_SEPARATOR);
+  }
+
+  same(a, b) {
+    return a.low === b.low && a.high === b.high;
   }
 }
 
@@ -586,7 +724,7 @@ class ClockSetting extends Setting {
 }
 
 export const isClock = (s) => s instanceof ClockSetting;
-export const isTemp = (s) => s instanceof TempSetting;
+export const isAlarm = (s) => s instanceof AlarmSetting;
 export const isNote = (s) => s instanceof NoteSetting;
 export const isText = (s) => s instanceof TextSetting;
 
@@ -611,7 +749,9 @@ const MIN_INTERVAL = 60;
 const MAX_INTERVAL = 86400;
 const MIN_DISPLAY_SECONDS = 5;
 const MAX_DISPLAY_SECONDS = 60;
-const MAX_HUMIDITY = 100;
+
+// Get and set commands for one alarm limit, e.g. AT+GETLOWT2: and AT+SETLOWT2:.
+const limit = (word) => ({ get: `AT+GET${word}:`, set: `AT+SET${word}:` });
 
 // Every known setting in read and write order.
 export const SETTINGS = [
@@ -629,14 +769,12 @@ export const SETTINGS = [
     [0, "C"],
     [1, "F"],
   ]),
-  new TempSetting("high-temp", "High temp alarm", "AT+GETHIGHTEMP:", "AT+SETHIGHTEMP:"),
-  new TempSetting("low-temp", "Low temp alarm", "AT+GETLOWTEMP:", "AT+SETLOWTEMP:"),
-  new TempSetting("high-temp2", "High temp alarm 2", "AT+GETHIGHT2:", "AT+SETHIGHT2:"),
-  new TempSetting("low-temp2", "Low temp alarm 2", "AT+GETLOWT2:", "AT+SETLOWT2:"),
-  new TempSetting("high-temp3", "High temp alarm 3", "AT+GETHIGHT3:", "AT+SETHIGHT3:"),
-  new TempSetting("low-temp3", "Low temp alarm 3", "AT+GETLOWT3:", "AT+SETLOWT3:"),
-  new HumiditySetting("high-humidity", "High humidity alarm", "AT+GETHIGHHUMI:", "AT+SETHIGHHUMI:", 0, MAX_HUMIDITY, "%RH"),
-  new HumiditySetting("low-humidity", "Low humidity alarm", "AT+GETLOWHUMI:", "AT+SETLOWHUMI:", 0, MAX_HUMIDITY, "%RH"),
+  new AlarmSetting("alarm", "Temp alarm", limit("LOWTEMP"), limit("HIGHTEMP"), TEMPERATURE_SCALE),
+  new AlarmSetting("alarm2", "Temp alarm 2", limit("LOWT2"), limit("HIGHT2"), TEMPERATURE_SCALE),
+  new AlarmSetting("alarm3", "Temp alarm 3", limit("LOWT3"), limit("HIGHT3"), TEMPERATURE_SCALE),
+  Object.assign(new AlarmSetting("humidity-alarm", "Humidity alarm", limit("LOWHUMI"), limit("HIGHHUMI"), HUMIDITY_SCALE), {
+    humidityOnly: true,
+  }),
   new EnumSetting("button-stop", "Stop by button", "AT+KEYSTOPENABLEGET:", "AT+KEYSTOPENABLESET:", ON_OFF),
   new EnumSetting("repeat-start", "Repeat start", "AT+GETMULTID:MULTON:", "AT+SETMULTID:MULTON:", ON_OFF),
   new IntSetting("display-time", "Display on time", "AT+GETMULTID:SLEEPTIME:", "AT+SETMULTID:SLEEPTIME:", MIN_DISPLAY_SECONDS, MAX_DISPLAY_SECONDS, "s"),
@@ -660,45 +798,33 @@ export async function readSettings(dev, onProgress = () => {}) {
   return state;
 }
 
-// Cross-field checks the vendor app enforces; returns an error or null.
-const LIMIT_PAIRS = [
-  ["high-temp", "low-temp", "temperature"],
-  ["high-humidity", "low-humidity", "humidity"],
-];
-
-export function checkLimits(state) {
-  for (const [hi, lo, what] of LIMIT_PAIRS) {
-    if (state[hi] != null && state[lo] != null && state[hi] <= state[lo]) {
-      return `high ${what} alarm must be above the low ${what} alarm`;
-    }
-  }
-  return null;
-}
-
 // Writes {name: raw} in table order, reads each back, and resolves to a list
-// of {setting, ok, message}.  "state" is updated with what the logger holds.
-export async function applyChanges(dev, changes, state, onProgress = () => {}) {
-  const results = [];
+// of {setting, ok, message}, temperatures in unit.  "state" is updated with
+// what the logger holds.
+export async function applyChanges(dev, changes, state, unit = CELSIUS, onProgress = () => {}) {
+  const written = []; // {setting, wanted, actual} or {setting, error}
   for (const s of SETTINGS) {
     if (!(s.name in changes)) continue;
     const wanted = changes[s.name];
     onProgress(s);
-    let actual;
     try {
       await s.write(dev, wanted);
-      actual = await s.read(dev);
+      const actual = await s.read(dev);
+      state[s.name] = actual;
+      written.push({ setting: s, wanted, actual });
     } catch (err) {
-      results.push({ setting: s, ok: false, message: err.message });
-      continue;
+      written.push({ setting: s, error: err.message });
     }
-    state[s.name] = actual;
+  }
+  // Described only once all are written.
+  return written.map(({ setting: s, wanted, actual, error }) => {
+    if (error !== undefined) return { setting: s, ok: false, message: error };
     const ok = isClock(s) ? s.verify(actual, wanted) : actual !== null && s.same(actual, wanted);
-    const shown = actual === null ? "no reply" : s.format(actual, state);
-    results.push({
+    const shown = actual === null ? "no reply" : s.format(actual, unit);
+    return {
       setting: s,
       ok,
-      message: ok ? shown : `wrote ${s.formatStaged(wanted, state)} but logger reports ${shown}`,
-    });
-  }
-  return results;
+      message: ok ? shown : `wrote ${s.formatStaged(wanted, unit)} but logger reports ${shown}`,
+    };
+  });
 }
