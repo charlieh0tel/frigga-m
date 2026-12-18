@@ -3,6 +3,8 @@
 import {
   ALARM_OFF,
   CELSIUS,
+  FAHRENHEIT,
+  ON_OFF,
   DEVICE_FILTERS,
   SETTINGS,
   Logger,
@@ -21,6 +23,25 @@ const BUTTON_IDS = ["connect", "sync-clock", "reload", "write"];
 const CONNECT_LABEL = "Connect logger";
 const DISCONNECT_LABEL = "Disconnect";
 const MISSING_LIMITS = "enter both a low and a high limit";
+// Logger display unit setting value meaning Fahrenheit.
+const LOGGER_UNIT_FAHRENHEIT = 1;
+const DISPLAY_UNIT = "unit";
+const DISPLAY_UNIT_HINT = "the logger's screen, and temperatures on this page";
+
+// The page's temperature unit for a logger display unit setting value.
+const pageUnit = (raw) => (raw === LOGGER_UNIT_FAHRENHEIT ? FAHRENHEIT : CELSIUS);
+
+// Alarm hints for the page's On checkbox and Low/High boxes, in place of the
+// typed "off" / "LOW..HIGH" syntax the hints from frigga.js describe.
+const TEMPERATURE_ALARM_HINT = "low below high; a number ending in C or F overrides the display unit";
+const HUMIDITY_ALARM_HINT = "whole numbers, low below high";
+
+function hintFor(s) {
+  if (isOnOff(s)) return "";
+  if (isAlarm(s)) return s.scale.symbol(CELSIUS) === CELSIUS ? TEMPERATURE_ALARM_HINT : HUMIDITY_ALARM_HINT;
+  if (s.name === DISPLAY_UNIT) return `${s.hint}; ${DISPLAY_UNIT_HINT}`;
+  return s.hint;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -35,7 +56,7 @@ const ui = {
   // (the "On" checkbox, the limit inputs and their unit) and saved, the
   // [low, high] texts from before "On" was unchecked, or null.
   rows: {},
-  tempUnit: CELSIUS, // temperatures are shown in, and bare ones typed in, this unit
+  tempUnit: CELSIUS, // temperatures are shown in, and bare ones typed in, this unit: the logger's display unit, staged or not
   clockSync: false, // true when the clock should be written even if the zone is unchanged
   busy: false,
 };
@@ -110,6 +131,16 @@ function tickClock() {
   if (node && raw) node.textContent = clockSetting.format(raw, ui.tempUnit);
 }
 
+const isOnOff = (s) => s.choices === ON_OFF;
+const ON = ON_OFF.find(([, label]) => label === "on")[0];
+const OFF = ON_OFF.find(([, label]) => label === "off")[0];
+
+// An on/off setting's control: an "On" checkbox, as alarms have.
+function onOffField(id) {
+  const box = el("input", { type: "checkbox", id });
+  return [el("div", { className: "controls" }, [el("label", { className: "on" }, [box, " On"])]), box];
+}
+
 function fieldFor(s) {
   if (s.choices) {
     return el(
@@ -129,7 +160,7 @@ function alarmField(s, id) {
   const on = el("input", { type: "checkbox", id });
   const [low, high] = [limitInput("low"), limitInput("high")];
   const symbol = el("span", { className: "symbol" });
-  const field = el("div", { className: "alarm" }, [
+  const field = el("div", { className: "controls" }, [
     el("label", { className: "on" }, [on, " On"]),
     el("label", { htmlFor: low.id, textContent: "Low" }),
     low,
@@ -146,15 +177,21 @@ function renderSettings() {
   ui.rows = {};
   const rows = writableSettings().map((s) => {
     const id = `field-${s.name}`;
-    const [field, controls] = isAlarm(s) ? alarmField(s, id) : [Object.assign(fieldFor(s), { id }), {}];
-    if (!isAlarm(s)) {
-      controls.field = field;
-      field.addEventListener(s.choices ? "change" : "input", () => onEdit(s));
+    let field;
+    let controls;
+    if (isAlarm(s)) {
+      [field, controls] = alarmField(s, id);
+    } else {
+      let input;
+      if (isOnOff(s)) [field, input] = onOffField(id);
+      else field = input = Object.assign(fieldFor(s), { id });
+      controls = { field: input };
+      input.addEventListener(s.choices ? "change" : "input", () => onEdit(s));
     }
     const counter = isText(s) ? el("span", { className: "counter" }) : null;
     const message = el("span", { className: "message" });
     const revert = el("button", { type: "button", className: "revert", textContent: "Revert" });
-    const hint = el("span", { className: "hint", textContent: s.hint });
+    const hint = el("span", { className: "hint", textContent: hintFor(s) });
     if (counter) hint.append(" ", counter);
     const row = el("div", { className: "row" }, [
       el("label", { htmlFor: id, textContent: s.label }),
@@ -186,7 +223,9 @@ function fillField(s) {
     fillAlarm(s);
   } else {
     const raw = currentOrStaged(s.name);
-    ui.rows[s.name].field.value = s.choices ? String(raw) : s.editText(raw, ui.tempUnit);
+    const { field } = ui.rows[s.name];
+    if (isOnOff(s)) field.checked = raw === ON;
+    else field.value = s.choices ? String(raw) : s.editText(raw, ui.tempUnit);
   }
   delete ui.errors[s.name];
   refreshRow(s);
@@ -220,9 +259,6 @@ function updateWriteButton() {
 function renderAll() {
   renderInfo();
   renderSettings();
-  for (const input of document.querySelectorAll('input[name="temp-unit"]')) {
-    input.checked = input.value === ui.tempUnit;
-  }
   updateWriteButton();
 }
 
@@ -240,6 +276,7 @@ function stage(s, raw) {
 // The raw value a row's controls stand for; throws if they are invalid.
 function typedValue(s) {
   const entry = ui.rows[s.name];
+  if (isOnOff(s)) return entry.field.checked ? ON : OFF;
   if (!isAlarm(s)) return s.parse(entry.field.value, ui.tempUnit);
   if (!entry.on.checked) return ALARM_OFF;
   const [low, high] = [entry.low.value, entry.high.value];
@@ -256,7 +293,15 @@ function onEdit(s) {
     delete ui.staged[s.name];
   }
   refreshRow(s);
+  followDisplayUnit(s);
   updateWriteButton();
+}
+
+// The page shows temperatures in the logger's display unit, staged or not.
+function followDisplayUnit(s) {
+  if (s.name !== DISPLAY_UNIT) return;
+  const unit = pageUnit(currentOrStaged(DISPLAY_UNIT));
+  if (unit !== ui.tempUnit) setTempUnit(unit);
 }
 
 // Unchecking an alarm's "On" stages off and keeps the limits typed so far;
@@ -279,6 +324,7 @@ function revertSetting(s) {
   if (isClock(s)) ui.clockSync = false;
   delete ui.staged[s.name];
   fillField(s);
+  followDisplayUnit(s);
   updateWriteButton();
 }
 
@@ -321,7 +367,7 @@ async function load() {
   try {
     const state = await readSettings(ui.logger, (s) => setStatus(`Reading ${s.label.toLowerCase()}...`));
     if (state.model == null) throw new Error("the device did not answer; is it a Frigga logger?");
-    Object.assign(ui, { state, staged: {}, errors: {}, clockSync: false });
+    Object.assign(ui, { state, staged: {}, errors: {}, clockSync: false, tempUnit: pageUnit(state.unit) });
     $("device").hidden = false;
     $("intro").hidden = true;
     renderAll();
@@ -447,9 +493,6 @@ async function start() {
   $("reload").addEventListener("click", reload);
   $("write").addEventListener("click", write);
   $("sync-clock").addEventListener("click", syncClock);
-  for (const input of document.querySelectorAll('input[name="temp-unit"]')) {
-    input.addEventListener("change", () => setTempUnit(input.value));
-  }
   $("settings").addEventListener("submit", (event) => event.preventDefault());
 
   navigator.hid.addEventListener("disconnect", (event) => {

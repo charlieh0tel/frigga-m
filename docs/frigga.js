@@ -739,7 +739,7 @@ function formatState(value) {
   return Number.isInteger(n) ? `${value}: ${STATES[n] ?? "unknown"}` : String(value);
 }
 
-const ON_OFF = [
+export const ON_OFF = [
   [0, "off"],
   [1, "on"],
 ];

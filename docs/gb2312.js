@@ -8,6 +8,9 @@ const TRAIL_LAST = 0xfe;
 const ASCII_LIMIT = 0x80;
 const PRIVATE_USE_FIRST = 0xe000;
 const PRIVATE_USE_LAST = 0xf8ff;
+// The GBK encoder writes the euro sign as the single byte 0x80, outside
+// GB2312, though some decoders read A2E3 as it.
+const EURO_SIGN = "\u20ac";
 
 // Map from a character to its two GB2312 bytes packed as lead << 8 | trail.
 let table = null;
@@ -20,7 +23,7 @@ function buildTable() {
       const ch = decoder.decode(Uint8Array.of(lead, trail));
       const code = ch.codePointAt(0);
       // Unassigned GB2312 slots decode to U+FFFD or private-use characters.
-      if (ch.length !== 1 || ch === "\ufffd") continue;
+      if (ch.length !== 1 || ch === "\ufffd" || ch === EURO_SIGN) continue;
       if (code >= PRIVATE_USE_FIRST && code <= PRIVATE_USE_LAST) continue;
       if (!map.has(ch)) map.set(ch, (lead << 8) | trail);
     }

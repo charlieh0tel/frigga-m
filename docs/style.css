@@ -116,20 +116,6 @@ button:disabled {
   flex: 1;
 }
 
-.units {
-  display: flex;
-  gap: 0.75rem;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.units legend {
-  float: left;
-  margin-right: 0.5rem;
-  color: var(--muted);
-}
-
 .row {
   display: grid;
   grid-template-columns: 12rem 1fr auto;
@@ -167,23 +153,23 @@ button:disabled {
   resize: vertical;
 }
 
-.row .alarm {
+.row .controls {
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem 0.6rem;
   align-items: center;
 }
 
-.row .alarm label {
+.row .controls label {
   padding-top: 0;
   font-weight: normal;
 }
 
-.row .alarm input.limit {
+.row .controls input.limit {
   width: 6rem;
 }
 
-.row .alarm input[type="checkbox"] {
+.row .controls input[type="checkbox"] {
   width: auto;
 }
 
@@ -277,6 +263,10 @@ footer {
 
 footer a {
   color: var(--accent);
+}
+
+footer p {
+  margin: 0.25rem 0;
 }
 
 @media (max-width: 40rem) {
