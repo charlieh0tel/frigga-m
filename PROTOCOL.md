@@ -167,6 +167,9 @@ Actions (not tested):
 Same framing; command set depends on the `AT+GETDEVTYPE:` string.  From
 vendor tables:
 
+- M1D#V1#1, M1E#V1#1: same commands as M2D#V1#1 without repeat start
+  (`AT+GETMULTID:MULTON:`).  M1H#V1#1: the M2H#V1#1 set, likewise.
+  Not tested on an M1.
 - Humidity models: `AT+GETHIGHHUMI:` `AT+GETLOWHUMI:` (+ `SET`).
 - Older models (no `#` in type): `AT+GETPDFPWD:` `AT+SETPDFPWD:`.
 - V1#2 / V2 models: `AT+GETPDFSOURDATA:`, `AT+GETRAWDATA:`,
