@@ -23,7 +23,7 @@ Commands:
   frigga.py settings            list setting names and accepted values
 
 No dependencies beyond the Python standard library. Needs read/write access
-to the logger's /dev/hidrawN node; see 70-frigga.rules.
+to the logger's /dev/hidrawN node; see udev/70-frigga.rules.
 """
 
 import argparse
@@ -109,7 +109,7 @@ class Logger:
         try:
             self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
         except PermissionError:
-            raise FriggaError("no permission for %s -- install 70-frigga.rules (see that file)" % path)
+            raise FriggaError("no permission for %s -- install udev/70-frigga.rules (see that file)" % path)
         except OSError as e:
             raise FriggaError("cannot open %s: %s" % (path, e.strerror))
         self.path = path

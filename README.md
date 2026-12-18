@@ -28,7 +28,7 @@ Needs libudev headers on Linux (`libudev-dev` on Debian/Ubuntu).
 The logger's HID node is root-only by default.  Install the udev rule:
 
 ```
-sudo cp 70-frigga.rules /etc/udev/rules.d/
+sudo cp udev/70-frigga.rules /etc/udev/rules.d/
 sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw
 ```

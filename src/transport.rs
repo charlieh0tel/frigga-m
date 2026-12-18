@@ -34,7 +34,7 @@ pub(crate) enum TransportError {
     NotFound,
     #[error("no attached logger has path or serial {0:?}")]
     NoMatch(String),
-    #[error("cannot open the logger: {0} (on Linux, install 70-frigga.rules)")]
+    #[error("cannot open the logger: {0} (on Linux, install udev/70-frigga.rules)")]
     Open(HidError),
     #[error(transparent)]
     Unencodable(#[from] Unencodable),
