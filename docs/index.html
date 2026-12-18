@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frigga logger configurator</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Frigga logger configurator</h1>
+  <button id="connect" type="button" hidden>Connect logger</button>
+</header>
+
+<main>
+  <section id="unsupported" class="notice" hidden></section>
+
+  <section id="intro">
+    <p>Configure a Frigga M1/M2 USB temperature logger from the browser,
+    on any OS.  Plug the logger in, click <b>Connect logger</b> and pick it
+    from the list.  Nothing is written until you click <b>Write</b>.</p>
+  </section>
+
+  <section id="device" hidden>
+    <dl id="info"></dl>
+
+    <div class="toolbar">
+      <fieldset class="units">
+        <legend>Show temperatures in</legend>
+        <label><input type="radio" name="display-unit" value="C"> C</label>
+        <label><input type="radio" name="display-unit" value="F"> F</label>
+      </fieldset>
+      <span class="spacer"></span>
+      <button id="sync-clock" type="button">Sync clock</button>
+      <button id="reload" type="button">Reload</button>
+      <button id="write" type="button" class="primary">Write</button>
+    </div>
+
+    <ul id="results"></ul>
+
+    <form id="settings" autocomplete="off"></form>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <p id="confirm-title"></p>
+    <ul id="confirm-lines"></ul>
+    <div class="buttons">
+      <button value="cancel" type="submit">Cancel</button>
+      <button value="ok" type="submit" class="primary" id="confirm-ok">OK</button>
+    </div>
+  </form>
+</dialog>
+
+<footer>
+  Unofficial; not affiliated with Frigga.  Use at your own risk.
+  <a href="https://github.com/charlieh0tel/frigga-m/blob/main/PROTOCOL.md">Protocol notes</a>
+</footer>
+</body>
+</html>

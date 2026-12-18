@@ -1,0 +1,20 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  ci:
+    # The shared definition, so this repo's CI matches the others: fmt
+    # (nightly, as AGENTS.md asks), clippy, tests, audit.  hidapi's Linux
+    # backend links libudev.
+    uses: charlieh0tel/deb-workflows/.github/workflows/rust-ci.yml@v1
+    permissions:
+      contents: read
+    with:
+      check-args: "--all-targets"
+      build-deps: "libudev-dev"

@@ -1,0 +1,7 @@
+# Frigga USB data loggers (M1/M2 series): let the logged-in user talk to the
+# HID configuration interface without root.
+#
+#   sudo cp 70-frigga.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=hidraw
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="28e9", ATTRS{idProduct}=="0277", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="464d", ATTRS{idProduct}=="0402", TAG+="uaccess"

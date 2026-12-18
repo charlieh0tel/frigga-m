@@ -1,0 +1,22 @@
+[package]
+name = "frigga-m"
+version = "0.1.0"
+edition = "2024"
+description = "Configure Frigga M1/M2 USB temperature loggers"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/charlieh0tel/frigga-m"
+
+[[bin]]
+name = "frigga"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+encoding_rs = "0.8.44"
+hidapi = "2.6.7"
+ratatui = "0.30.2"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+thiserror = "2.0.21"
